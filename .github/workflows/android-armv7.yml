@@ -1,0 +1,130 @@
+name: Android armeabi-v7a
+
+# The 32-bit Android build (configure.py --android-abi=armeabi-v7a, for
+# devices whose Android is 32-bit only: port/android/README.md), on the
+# armv7 branch: the debug APK, the guest image's link map and the build's
+# log, as artifacts. Started by hand, it can also build arm64-v8a, to check
+# that a change to the 32-bit build left the 64-bit one as it was.
+on:
+  push:
+    branches:
+      - armv7
+    paths-ignore:
+      - "**.md"
+  workflow_dispatch:
+    inputs:
+      abi:
+        description: "The ABI to build"
+        type: choice
+        options:
+          - armeabi-v7a
+          - arm64-v8a
+        default: armeabi-v7a
+      config:
+        description: "The configuration (tools/ci_build.py)"
+        type: choice
+        options:
+          - debug
+          - release
+        default: debug
+
+concurrency:
+  group: android-armv7-${{ github.ref }}-${{ inputs.abi || 'armeabi-v7a' }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CI_COMPILER_LAUNCHER: ccache
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_BASEDIR: ${{ github.workspace }}
+  CCACHE_MAXSIZE: 1G
+  HALO_ABI: ${{ inputs.abi || 'armeabi-v7a' }}
+  HALO_CONFIG: ${{ inputs.config || 'debug' }}
+
+jobs:
+  android:
+    # The runner image has the Android SDK and NDK, a JDK and CMake.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Install the toolchain
+        run: |
+          mkdir -p "$RUNNER_TEMP/tools"
+          # (each download checked against the hash it had when it was pinned)
+          curl -fsSL -o ninja.zip https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-linux.zip
+          curl -fsSL -o ccache.tar.xz https://github.com/ccache/ccache/releases/download/v4.10.2/ccache-4.10.2-linux-x86_64.tar.xz
+          sha256sum -c - <<'EOF'
+          6f98805688d19672bd699fbbfa2c2cf0fc054ac3df1f0e6a47664d963d530255  ninja.zip
+          80cab87bd510eca796467aee8e663c398239e0df1c4800a0b5dff11dca0b4f18  ccache.tar.xz
+          EOF
+          unzip -q ninja.zip -d "$RUNNER_TEMP/tools" && rm ninja.zip
+          tar -xJf ccache.tar.xz -C "$RUNNER_TEMP/tools" --strip-components=1 ccache-4.10.2-linux-x86_64/ccache && rm ccache.tar.xz
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-android-${{ env.HALO_ABI }}-${{ env.HALO_CONFIG }}-${{ github.sha }}
+          restore-keys: ccache-android-${{ env.HALO_ABI }}-${{ env.HALO_CONFIG }}-
+
+      # musl and SDL, which configure.py fetches
+      - uses: actions/cache@v4
+        with:
+          path: build/android/third_party
+          key: android-third-party-${{ hashFiles('port/android/patches/**') }}-musl-1.2.5-sdl-3.4.16
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ hashFiles('port/android/**/*.gradle*', 'port/android/gradle/wrapper/gradle-wrapper.properties') }}
+
+      # (every unit that fails is in the log, not only the first)
+      - name: Build
+        run: |
+          set -o pipefail
+          clang --version
+          echo "NDK: $ANDROID_NDK_HOME"
+          cpu=""
+          if [ "$HALO_ABI" = armeabi-v7a ]; then cpu="--android-guest-cpu=cortex-a55"; fi
+          python3 tools/ci_build.py android "$HALO_CONFIG" --android-abi="$HALO_ABI" $cpu --keep-going 2>&1 | tee build.log
+
+      - name: Compile cache
+        if: always()
+        run: ccache --show-stats
+
+      - name: What the APK holds
+        run: |
+          unzip -l dist/halo-android-$HALO_CONFIG/*.apk | grep -E "lib/|assets/halo_guest" || true
+          ls -l build/android/halo_guest.elf
+          "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf -hlS build/android/halo_guest.elf | head -80
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: halo-android-${{ env.HALO_ABI }}-${{ env.HALO_CONFIG }}
+          path: dist/halo-android-${{ env.HALO_CONFIG }}
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-logs-${{ env.HALO_ABI }}-${{ env.HALO_CONFIG }}
+          path: |
+            build.log
+            build/android/halo_guest.elf.map
+            build/android/sdl3-configure.log
+            build/android/sdl3-build.log
+            build/android/abi.txt
+          retention-days: 7
+
+      # the image with its symbols, for llvm-symbolizer on a crash's addresses
+      - uses: actions/upload-artifact@v4
+        with:
+          name: halo-guest-elf-${{ env.HALO_ABI }}-${{ env.HALO_CONFIG }}
+          path: build/android/halo_guest.elf
+          retention-days: 7

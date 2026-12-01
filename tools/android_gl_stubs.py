@@ -16,7 +16,11 @@ guest wrapper that widens such arguments and calls an import named
 hostgl_<function>, which the host resolves to the real entry point. Functions
 returning a string go through host_gl_get_string instead.
 
-Usage: android_gl_stubs.py gl.h gl32.h gl2ext.h output.c imports.list
+With --same-abi (the armeabi-v7a build, whose guest and host are both
+32-bit ARM code with one calling convention) nothing is widened: each
+wrapper passes its arguments on as they are.
+
+Usage: android_gl_stubs.py [--same-abi] gl.h gl32.h gl2ext.h output.c imports.list
 """
 
 import re
@@ -55,7 +59,11 @@ def split_parameter(param: str):
 
 
 def main():
-    gl_header, gl32, gl2ext, output, imports = sys.argv[1:6]
+    arguments = sys.argv[1:]
+    same_abi = arguments[0] == "--same-abi"
+    if same_abi:
+        arguments = arguments[1:]
+    gl_header, gl32, gl2ext, output, imports = arguments[:5]
     functions = android_functions(gl_header)
     protos = prototypes(gl32, gl2ext)
     out = [
@@ -92,7 +100,7 @@ def main():
             ]
             table.append(name)
             continue
-        if name == "glShaderSource":
+        if name == "glShaderSource" and not same_abi:
             # an array of pointers: widen each to a host pointer
             import_names.append("hostgl_glShaderSource")
             out += [
@@ -116,7 +124,7 @@ def main():
             continue
         if "*" in ret:
             raise SystemExit(f"{name}: returns a pointer; add a special case")
-        if any(p.count("*") > 1 for p, _ in plist):
+        if any(p.count("*") > 1 for p, _ in plist) and not same_abi:
             raise SystemExit(f"{name}: takes an array of pointers; add a special case")
         decl_params, host_params, call_args = [], [], []
         integer_index = 0
@@ -125,7 +133,7 @@ def main():
             decl_params.append(f"{ptype} {arg}")
             is_pointer = "*" in ptype
             base = ptype.replace("const", "").strip()
-            if base in FLOAT_TYPES and not is_pointer:
+            if same_abi or (base in FLOAT_TYPES and not is_pointer):
                 host_params.append(ptype)
                 call_args.append(arg)
                 continue

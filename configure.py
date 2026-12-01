@@ -90,6 +90,20 @@ parser.add_argument(
     help="clang with the arm64_32 target for the Android guest (default: clang)",
 )
 parser.add_argument(
+    "--android-abi",
+    choices=["arm64-v8a", "armeabi-v7a"],
+    default="arm64-v8a",
+    help="the Android build's ABI: arm64-v8a (the default), or armeabi-v7a for devices whose Android is 32-bit "
+    "only (port/android/README.md, \"32-bit devices\")",
+)
+parser.add_argument(
+    "--android-guest-cpu",
+    type=str,
+    metavar="CPU",
+    help="the processor the armeabi-v7a guest is compiled for (clang's -mcpu, cortex-a55 say), when the build "
+    "is for one device (default: any ARMv7-A processor with NEON)",
+)
+parser.add_argument(
     "--web-emcc",
     type=str,
     help="Emscripten's emcc for `ninja web` (default: emcc on the PATH, then EMSDK's or ~/emsdk's)",
@@ -145,6 +159,8 @@ sln = SimpleNamespace(
     port_pgo_profile=args.pgo_profile,
     android_ndk=args.android_ndk,
     android_guest_cc=args.android_guest_cc,
+    android_abi=args.android_abi,
+    android_guest_cpu=args.android_guest_cpu,
     web_emcc=args.web_emcc,
 )
 if not is_windows():

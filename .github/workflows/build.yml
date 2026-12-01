@@ -22,6 +22,10 @@ name: Build
 # site on GitHub Pages (https://halocombatevolved.com/, port/web/README.md).
 on:
   push:
+    # (the armv7 branch builds only its own Android build:
+    # .github/workflows/android-armv7.yml)
+    branches:
+      - main
     paths-ignore:
       - "**.md"
   workflow_dispatch:

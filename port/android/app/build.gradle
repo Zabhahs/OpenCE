@@ -6,6 +6,12 @@ plugins {
 // native libraries (jniLibs) and the guest image (assets)
 def staged = new File(rootDir, "../../build/android")
 
+// the ABI the native parts were built for: arm64-v8a, or armeabi-v7a after
+// configure.py --android-abi=armeabi-v7a, which writes it here
+// (tools/android_build.py)
+def abiFile = new File(staged, "abi.txt")
+def haloAbi = abiFile.isFile() ? abiFile.text.trim() : "arm64-v8a"
+
 // a build of main knows its number (tools/ci_build.py), which names its
 // release and which the self-updater (Updater.java) compares; others have
 // none and never look for updates
@@ -29,7 +35,7 @@ android {
         versionName buildNumber > 0 ? "build " + buildNumber : "1.0"
         buildConfigField "int", "HALO_BUILD_NUMBER", "${buildNumber}"
         ndk {
-            abiFilters "arm64-v8a"
+            abiFilters haloAbi
         }
     }
 

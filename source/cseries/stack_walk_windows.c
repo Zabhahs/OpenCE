@@ -734,7 +734,7 @@ static unsigned long walk_up(
 
 	if (walk_up_current_frame)
 	{
-#ifdef HALO_ARM64_GUEST
+#if defined(HALO_ARM64_GUEST) && !defined(HALO_ARM32_GUEST) /* port: the 32-bit ARM guest's frame records are x86's, 4 bytes each */
 		/* an AArch64 frame record: the caller's frame pointer, then the
 		return address, 8 bytes each (the upper halves are zero) */
 		routine_address = ((unsigned long *)walk_up_current_frame)[2];

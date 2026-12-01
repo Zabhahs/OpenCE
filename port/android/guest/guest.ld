@@ -20,10 +20,14 @@ SECTIONS
 	.guest_init : {
 		__guest_init_start = .;
 		KEEP(*(.guest_init))
+		/* the 32-bit ARM guest's constructors, compiled straight to ELF, in
+		the order of their priorities */
+		KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*)))
+		KEEP(*(.init_array))
 		__guest_init_end = .;
 	}
 	.bss : { *(.bss .bss.*) *(COMMON) }
 	. = ALIGN(0x1000);
 	__guest_image_end = .;
-	/DISCARD/ : { *(.comment) *(.note.*) *(.guest_fini) *(.eh_frame) }
+	/DISCARD/ : { *(.comment) *(.note.*) *(.guest_fini) *(.eh_frame) *(.fini_array .fini_array.*) *(.ARM.exidx*) *(.ARM.extab*) }
 }

@@ -20,6 +20,15 @@ write to each. Other faults are reported (with guest-relative addresses) and
 passed on to the previous handler. Under ARM translation (the x86 emulator)
 page faults cannot be caught, and the tracking compares page contents
 instead (host_watch_hash.c).
+
+In the armeabi-v7a build the whole process is below 4 GB, and short of
+addresses rather than of low ones: the kernel leaves it 3 GB for ART's heap,
+the libraries, the GPU driver's mappings and the guest. The pools are
+smaller there and the kernel places them, an allocation larger than a pool
+gets one of its own (given back when it is freed), and the SIGBUS handler
+performs the guest's VFP loads and stores at addresses that are not
+multiples of 4, which 32-bit ARM refuses and the game, written for x86,
+may make.
 */
 
 #include "host.h"
@@ -46,15 +55,23 @@ instead (host_watch_hash.c).
 #define PAGE 0x1000ULL
 #define LOW_LIMIT 0x100000000ULL
 #define LOW_START 0x01000000ULL
+#ifdef __LP64__
 #define POOL_SIZE (256ULL * 1024 * 1024)
-#define POOL_PAGES (POOL_SIZE / PAGE)
 #define MAXIMUM_POOLS 12
+#else
+#define POOL_SIZE (64ULL * 1024 * 1024)
+#define MAXIMUM_POOLS 48
+/* the largest single allocation (a pool of its own) */
+#define LARGEST_POOL_SIZE (1024ULL * 1024 * 1024)
+#endif
+#define POOL_PAGES (POOL_SIZE / PAGE)
 
 struct pool
 {
 	uint64_t base;
+	uint32_t pages; /* POOL_PAGES, or more for one made for a larger allocation (32-bit) */
 	uint32_t free_pages;
-	uint8_t used[POOL_PAGES]; /* 1 for each page handed out */
+	uint8_t used[]; /* 1 for each page handed out */
 };
 
 static struct pool *pools[MAXIMUM_POOLS];
@@ -554,7 +571,9 @@ void host_memory_report_low_mappings(FILE *file)
 	fclose(maps);
 }
 
-static struct pool *pool_new(void)
+#ifdef __LP64__
+/* (pages: what the caller is about to take, never more than a pool) */
+static struct pool *pool_new(uint64_t pages)
 {
 	/* above the image first: ART allocates its own low-4 GB memory from
 	the bottom up */
@@ -562,6 +581,7 @@ static struct pool *pool_new(void)
 	struct pool *pool;
 	int attempt;
 
+	(void)pages;
 	if (pool_count == MAXIMUM_POOLS)
 		return NULL;
 	for (attempt = 0; attempt < 64; attempt++)
@@ -577,8 +597,9 @@ static struct pool *pool_new(void)
 			return NULL;
 		if (reserve(address, POOL_SIZE, 0) == 0)
 		{
-			pool = calloc(1, sizeof(*pool));
+			pool = calloc(1, sizeof(*pool) + POOL_PAGES);
 			pool->base = address;
+			pool->pages = POOL_PAGES;
 			pool->free_pages = POOL_PAGES;
 			pools[pool_count++] = pool;
 			host_logf(HOST_LOG_INFO, "guest memory pool %d at %08llx", pool_count - 1, (unsigned long long)address);
@@ -589,6 +610,50 @@ static struct pool *pool_new(void)
 	}
 	return NULL;
 }
+#else
+/* The 32-bit process: every address is below 4 GB, so the kernel places the
+pool, in the largest piece of POOL_SIZE down to what the caller is about to
+take (pages) that the address space still has; a larger allocation gets a
+pool of exactly its size. */
+static struct pool *pool_new(uint64_t pages)
+{
+	uint64_t wanted = pages * PAGE;
+	uint64_t size = wanted > POOL_SIZE ? wanted : POOL_SIZE;
+	struct pool *pool;
+	void *address;
+
+	if (pool_count == MAXIMUM_POOLS)
+		return NULL;
+	for (;;)
+	{
+		address = mmap(NULL, (size_t)size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+		if (address != MAP_FAILED || size == wanted)
+			break;
+		size /= 2;
+		if (size < wanted)
+			size = wanted;
+	}
+	if (address == MAP_FAILED)
+	{
+		host_logf(HOST_LOG_ERROR, "no address space for %llu KB of guest memory (%s)",
+			(unsigned long long)(wanted / 1024), strerror(errno));
+		return NULL;
+	}
+	pool = calloc(1, sizeof(*pool) + (size_t)(size / PAGE));
+	if (!pool)
+	{
+		munmap(address, (size_t)size);
+		return NULL;
+	}
+	pool->base = (uintptr_t)address;
+	pool->pages = (uint32_t)(size / PAGE);
+	pool->free_pages = pool->pages;
+	pools[pool_count++] = pool;
+	host_logf(HOST_LOG_INFO, "guest memory pool %d at %08llx (%llu MB)", pool_count - 1,
+		(unsigned long long)pool->base, (unsigned long long)(size >> 20));
+	return pool;
+}
+#endif
 
 /* The fixed ranges: the Xbox window and, right above it, room for the guest
 image (HALO_GUEST_IMAGE_RESERVE), reserved as early as the process allows
@@ -717,7 +782,7 @@ static void *pool_take(struct pool *pool, uint64_t pages)
 
 	if (pool->free_pages < pages)
 		return NULL;
-	for (page = 0; page < POOL_PAGES; page++)
+	for (page = 0; page < pool->pages; page++)
 	{
 		if (pool->used[page])
 		{
@@ -742,14 +807,19 @@ void *host_low_map(size_t size, int protection)
 	void *address = NULL;
 	int index;
 
+#ifdef __LP64__
 	if (!pages || pages > POOL_PAGES)
 		return NULL;
+#else
+	if (!pages || pages > LARGEST_POOL_SIZE / PAGE)
+		return NULL;
+#endif
 	pthread_mutex_lock(&memory_lock);
 	for (index = 0; index < pool_count && !address; index++)
 		address = pool_take(pools[index], pages);
 	if (!address)
 	{
-		struct pool *pool = pool_new();
+		struct pool *pool = pool_new(pages);
 
 		if (pool)
 			address = pool_take(pool, pages);
@@ -771,7 +841,7 @@ static struct pool *pool_of(uint64_t address, uint64_t size)
 
 	for (index = 0; index < pool_count; index++)
 	{
-		if (in_range(address, size, pools[index]->base, pools[index]->base + POOL_SIZE))
+		if (in_range(address, size, pools[index]->base, pools[index]->base + pools[index]->pages * PAGE))
 			return pools[index];
 	}
 	return NULL;
@@ -799,6 +869,25 @@ void host_low_unmap(void *address, size_t size)
 				pool->free_pages++;
 			}
 		}
+#ifndef __LP64__
+		/* a pool made for one large allocation, now free: its addresses go
+		back to the process */
+		if (pool->pages != POOL_PAGES && pool->free_pages == pool->pages)
+		{
+			int index;
+
+			munmap((void *)(uintptr_t)pool->base, (size_t)(pool->pages * PAGE));
+			for (index = 0; index < pool_count; index++)
+			{
+				if (pools[index] == pool)
+				{
+					pools[index] = pools[--pool_count];
+					break;
+				}
+			}
+			free(pool);
+		}
+#endif
 	}
 	pthread_mutex_unlock(&memory_lock);
 }
@@ -931,6 +1020,38 @@ static void mark_written(uint64_t page)
 
 static struct sigaction previous_segv, previous_bus, previous_ill;
 
+#ifdef __arm__
+/* the 32-bit ARM host: the kernel's registers, and the guest's frame
+records (ARM code with a frame pointer keeps the caller's r11 and its own
+return address at r11) */
+static void report_crash(int signal_number, siginfo_t *information, void *context)
+{
+	ucontext_t *ucontext = context;
+	const struct sigcontext *registers = (const struct sigcontext *)&ucontext->uc_mcontext;
+	const unsigned long *r = &registers->arm_r0;
+	uint32_t pc = registers->arm_pc, lr = registers->arm_lr, fp = registers->arm_fp;
+	int index;
+
+	host_logf(HOST_LOG_ERROR, "signal %d (code %d) at address %p: pc %08x lr %08x sp %08lx cpsr %08lx",
+		signal_number, information->si_code, information->si_addr, pc, lr, registers->arm_sp, registers->arm_cpsr);
+	if (pc >= host_image.base && pc < host_image.end)
+		host_logf(HOST_LOG_ERROR, "  in the guest image: addr2line -e halo_guest.elf 0x%x 0x%x", pc, lr);
+	for (index = 0; index < 16; index += 4)
+		host_logf(HOST_LOG_ERROR, "  r%-2d %08lx %08lx %08lx %08lx", index, r[index], r[index + 1], r[index + 2],
+			r[index + 3]);
+	for (index = 0; index < 24 && fp && (fp & 3) == 0; index++)
+	{
+		const uint32_t *frame = (const uint32_t *)(uintptr_t)fp;
+
+		if (!host_low_owns(fp, 8))
+			break;
+		host_logf(HOST_LOG_ERROR, "  frame %2d: return %08x", index, frame[1]);
+		if (frame[0] <= fp)
+			break;
+		fp = frame[0];
+	}
+}
+#else
 static void report_crash(int signal_number, siginfo_t *information, void *context)
 {
 	ucontext_t *ucontext = context;
@@ -967,6 +1088,7 @@ static void report_crash(int signal_number, siginfo_t *information, void *contex
 		}
 	}
 }
+#endif
 
 static void chain(struct sigaction *previous, int signal_number, siginfo_t *information, void *context)
 {
@@ -986,7 +1108,7 @@ static void chain(struct sigaction *previous, int signal_number, siginfo_t *info
 
 static void segv_handler(int signal_number, siginfo_t *information, void *context)
 {
-	uint64_t address = (uint64_t)information->si_addr;
+	uint64_t address = (uint64_t)(uintptr_t)information->si_addr;
 
 	if (watch_active && in_window(address))
 	{
@@ -1004,8 +1126,190 @@ static void segv_handler(int signal_number, siginfo_t *information, void *contex
 	chain(&previous_segv, signal_number, information, context);
 }
 
+#ifdef __arm__
+/* ---------- misaligned VFP loads and stores (32-bit ARM)
+
+A 32-bit ARM processor loads and stores words at any address, but refuses
+its floating-point registers' loads and stores (VLDR, VSTR) at one that is
+not a multiple of 4. The kernel repairs the like for the integer registers'
+multiple loads and stores, and sends SIGBUS for these. The game was written
+for x86, which has no such rule, and nothing checked its pointers for it on
+the other ports (AArch64 and WebAssembly have none either). So the host
+does a guest's such load or store here, on the registers the kernel saved
+for the handler, and goes on after it. Each costs a signal: the first ones
+are logged with their addresses, for the source to be repaired if a path
+proves hot.
+
+Only ARM (not Thumb) instructions of the guest image are done: the guest is
+compiled so (tools/android_build.py), and the host's own code has no such
+pointers. */
+
+#define VFP_FRAME_MAGIC 0x56465001u
+
+/* the kernel's record of the VFP registers in a signal frame
+(struct vfp_sigframe, in uc_regspace) */
+struct vfp_frame
+{
+	unsigned long magic;
+	unsigned long size;
+	unsigned long long registers[32];
+	unsigned long status;
+};
+
+/* a VFP load from address, in ARM code: host_unaligned_initialize's probe */
+uint32_t host_unaligned_probe(const void *address);
+__asm__(
+	"	.text\n"
+	"	.arm\n"
+	"	.p2align 2\n"
+	"	.globl host_unaligned_probe\n"
+	"	.hidden host_unaligned_probe\n"
+	"	.type host_unaligned_probe,%function\n"
+	"host_unaligned_probe:\n"
+	"	vldr s0, [r0]\n"
+	"	vmov r0, s0\n"
+	"	bx lr\n"
+	"	.size host_unaligned_probe, .-host_unaligned_probe\n"
+	"	.thumb\n");
+
+/* whether the kernel reports such a fault with the pc already past the
+instruction (its fix-up code moves the pc on before it finds that it does
+not know the instruction); found by host_unaligned_initialize */
+static int unaligned_pc_is_past;
+static volatile int unaligned_probe_result;
+static volatile unsigned long unaligned_count;
+
+static struct vfp_frame *vfp_frame_of(ucontext_t *ucontext)
+{
+	unsigned long *record = ucontext->uc_regspace;
+	unsigned long *end = ucontext->uc_regspace + sizeof(ucontext->uc_regspace) / sizeof(ucontext->uc_regspace[0]);
+
+	/* (records of a magic number and a size, ended by a zero) */
+	while (record + 2 <= end && record[0] && record[1] >= 8 && record[1] <= sizeof(ucontext->uc_regspace))
+	{
+		if (record[0] == VFP_FRAME_MAGIC && record[1] >= sizeof(struct vfp_frame))
+			return (struct vfp_frame *)record;
+		record = (unsigned long *)((char *)record + record[1]);
+	}
+	return NULL;
+}
+
+/* whether instruction is a VLDR or VSTR whose address, with these
+registers and itself at pc, is address */
+static int unaligned_vfp_matches(uint32_t instruction, uint32_t pc, const struct sigcontext *registers, uint32_t address)
+{
+	const unsigned long *r = &registers->arm_r0;
+	uint32_t base_register = (instruction >> 16) & 15;
+	uint32_t base = base_register == 15 ? (pc & ~3u) + 8 : (uint32_t)r[base_register];
+	uint32_t offset = (instruction & 0xff) << 2;
+
+	/* cond 1101 U D 0 L Rn Vd 101 size imm8 */
+	if ((instruction & 0x0f200e00) != 0x0d000a00 || (instruction >> 28) == 15)
+		return 0;
+	return ((instruction & (1u << 23)) ? base + offset : base - offset) == address;
+}
+
+static int emulate_unaligned_vfp(siginfo_t *information, ucontext_t *ucontext)
+{
+	struct sigcontext *registers = (struct sigcontext *)&ucontext->uc_mcontext;
+	uint32_t address = (uint32_t)(uintptr_t)information->si_addr;
+	uint32_t pc = registers->arm_pc;
+	uint32_t at = 0, instruction = 0;
+	struct vfp_frame *vfp;
+	int probe, is_double, load;
+	uint32_t number;
+
+	if (information->si_code != BUS_ADRALN || (registers->arm_cpsr & 0x20) || (pc & 3) || !(address & 3))
+		return 0;
+	probe = pc >= (uint32_t)(uintptr_t)host_unaligned_probe && pc < (uint32_t)(uintptr_t)host_unaligned_probe + 12;
+	if (!probe && !(pc >= host_image.base + 4 && pc < host_image.end))
+		return 0;
+	if (probe)
+	{
+		/* the first one, made to learn where the kernel leaves the pc */
+		unaligned_pc_is_past = pc != (uint32_t)(uintptr_t)host_unaligned_probe;
+	}
+	at = unaligned_pc_is_past ? pc - 4 : pc;
+	instruction = *(const uint32_t *)(uintptr_t)at;
+	if (!unaligned_vfp_matches(instruction, at, registers, address))
+		return 0;
+	vfp = vfp_frame_of(ucontext);
+	if (!vfp)
+		return 0;
+	is_double = (instruction >> 8) & 1;
+	load = (instruction >> 20) & 1;
+	if (is_double)
+	{
+		number = (((instruction >> 22) & 1) << 4) | ((instruction >> 12) & 15);
+		if (load)
+			memcpy(&vfp->registers[number], (const void *)(uintptr_t)address, 8);
+		else
+			memcpy((void *)(uintptr_t)address, &vfp->registers[number], 8);
+	}
+	else
+	{
+		number = (((instruction >> 12) & 15) << 1) | ((instruction >> 22) & 1);
+		if (load)
+			memcpy((char *)&vfp->registers[number >> 1] + 4 * (number & 1), (const void *)(uintptr_t)address, 4);
+		else
+			memcpy((void *)(uintptr_t)address, (const char *)&vfp->registers[number >> 1] + 4 * (number & 1), 4);
+	}
+	registers->arm_pc = at + 4;
+	if (probe)
+	{
+		unaligned_probe_result = 1;
+	}
+	else
+	{
+		unsigned long count = __sync_add_and_fetch(&unaligned_count, 1);
+
+		if (count <= 32 || (count & (count - 1)) == 0)
+			host_logf(HOST_LOG_WARN, "misaligned VFP %s at %08x of address %08x done by the host (%lu so far)",
+				load ? "load" : "store", at, address, count);
+	}
+	return 1;
+}
+
+/* Makes one misaligned load, to learn how the kernel reports it and whether
+the handler can do it; says in the log what will become of the guest's. */
+void host_unaligned_initialize(void)
+{
+	static const unsigned char bytes[8] = { 0, 0x78, 0x56, 0x34, 0x12, 0, 0, 0 };
+	uint32_t value = host_unaligned_probe(bytes + 1);
+
+	if (unaligned_probe_result && value == 0x12345678)
+		host_logf(HOST_LOG_INFO, "misaligned VFP loads and stores: done by the host (the kernel reports the pc %s the instruction)",
+			unaligned_pc_is_past ? "past" : "at");
+	else if (value == 0x12345678)
+		host_logf(HOST_LOG_INFO, "misaligned VFP loads and stores: done by the processor or the kernel");
+	else
+		host_logf(HOST_LOG_WARN, "misaligned VFP loads and stores: not available (the probe read %08x)", value);
+}
+#endif
+
 static void bus_handler(int signal_number, siginfo_t *information, void *context)
 {
+#ifdef __arm__
+	if (emulate_unaligned_vfp(information, context))
+		return;
+	{
+		/* the probe, if the handler could not do its load: return from it
+		with a value that says so, rather than end the app at its start */
+		ucontext_t *ucontext = context;
+		struct sigcontext *registers = (struct sigcontext *)&ucontext->uc_mcontext;
+		uint32_t pc = registers->arm_pc;
+
+		if (pc >= (uint32_t)(uintptr_t)host_unaligned_probe && pc < (uint32_t)(uintptr_t)host_unaligned_probe + 12 &&
+			!(registers->arm_cpsr & 0x20))
+		{
+			registers->arm_r0 = 0xbad0bad0;
+			registers->arm_pc = registers->arm_lr & ~1ul;
+			if (registers->arm_lr & 1)
+				registers->arm_cpsr |= 0x20;
+			return;
+		}
+	}
+#endif
 	report_crash(signal_number, information, context);
 	chain(&previous_bus, signal_number, information, context);
 }
@@ -1029,6 +1333,9 @@ void host_install_signal_handlers(void)
 	sigaction(SIGBUS, &action, &previous_bus);
 	action.sa_sigaction = ill_handler;
 	sigaction(SIGILL, &action, &previous_ill);
+#ifdef __arm__
+	host_unaligned_initialize();
+#endif
 }
 
 void host_memory_watch_initialize(void)

@@ -56,7 +56,7 @@ static void *stack_allocate(size_t size, void **mapping, size_t *mapping_size)
 
 static int on_guest_stack(void)
 {
-	uint64_t sp = (uint64_t)__builtin_frame_address(0);
+	uint64_t sp = (uint64_t)(uintptr_t)__builtin_frame_address(0);
 
 	return sp < 0x100000000ULL;
 }

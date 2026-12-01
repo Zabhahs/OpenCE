@@ -61,6 +61,19 @@ static void sample_handler(int signal_number, siginfo_t *information, void *cont
 	const struct sigcontext *registers = (const struct sigcontext *)&ucontext->uc_mcontext;
 	char line[512];
 	int length, depth;
+#ifdef __arm__
+	/* the 32-bit ARM host: the guest's frame records are the caller's r11
+	and the return address, 4 bytes each */
+	uint32_t fp = registers->arm_fp;
+
+	(void)signal_number;
+	(void)information;
+	length = snprintf(line, sizeof(line), "sample tid %d: pc %lx lr %lx", gettid(),
+		registers->arm_pc, registers->arm_lr);
+	for (depth = 0; depth < 12 && fp && !(fp & 3) && host_low_owns(fp, 8); depth++)
+	{
+		const uint32_t *frame = (const uint32_t *)(uintptr_t)fp;
+#else
 	uint64_t fp = registers->regs[29];
 
 	(void)signal_number;
@@ -70,6 +83,7 @@ static void sample_handler(int signal_number, siginfo_t *information, void *cont
 	for (depth = 0; depth < 12 && fp && fp < 0x100000000ULL && !(fp & 7) && host_low_owns(fp, 16); depth++)
 	{
 		const uint64_t *frame = (const uint64_t *)fp;
+#endif
 
 		length += snprintf(line + length, sizeof(line) - length, " %llx", (unsigned long long)frame[1]);
 		if (frame[0] <= fp)

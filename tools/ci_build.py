@@ -87,6 +87,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("platform", choices=sorted(OUTPUTS))
     parser.add_argument("config", choices=["debug", "release", "profile"])
+    parser.add_argument("--android-abi", choices=["arm64-v8a", "armeabi-v7a"],
+                        help="the Android build's ABI (configure.py --android-abi)")
+    parser.add_argument("--android-guest-cpu", metavar="CPU",
+                        help="the processor of the armeabi-v7a guest (configure.py --android-guest-cpu)")
+    parser.add_argument("--keep-going", action="store_true",
+                        help="ninja goes on past a unit that fails (ninja -k 0), so that a log has every error")
     args = parser.parse_args()
 
     configure = [sys.executable, "configure.py", "--portable"]
@@ -99,6 +105,10 @@ def main() -> int:
     launcher = os.environ.get("CI_COMPILER_LAUNCHER")
     if launcher:
         configure += ["--compiler-launcher", launcher]
+    if args.android_abi:
+        configure.append(f"--android-abi={args.android_abi}")
+    if args.android_guest_cpu:
+        configure.append(f"--android-guest-cpu={args.android_guest_cpu}")
     # a build of main knows its number, which names its release (build-<n>),
     # for the self-updater (port/linux/src/updater.c, and the Android app);
     # other builds have none, and never look for updates
@@ -119,7 +129,7 @@ def main() -> int:
     if args.platform == "android":
         # the native part, then the app around it (Gradle's variant of the
         # same name: release is signed with the debug key, not debuggable)
-        run(["ninja", "android"])
+        run(["ninja", *(["-k", "0"] if args.keep_going else []), "android"])
         gradlew = "gradlew.bat" if os.name == "nt" else "./gradlew"
         variant = "release" if args.config == "release" else "debug"
         run([gradlew, "--console=plain", "-q", f"assemble{variant.capitalize()}"], cwd=ROOT / "port/android")

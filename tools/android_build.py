@@ -101,6 +101,63 @@ GUEST_ABI_FLAGS = [
     "-O2",
 ]
 
+# The 32-bit guest (configure.py --android-abi=armeabi-v7a), for devices
+# whose Android is 32-bit only: ARMv7-A code is ILP32 as it is, so clang
+# compiles it straight to ELF objects, with no conversion. Its floating-point
+# arguments go in the integer registers (softfp), as the NDK's armeabi-v7a
+# host passes them, so the two halves call each other directly.
+GUEST_ARM_ABI_FLAGS = [
+    "--target=armv7a-unknown-linux-gnueabi",
+    "-mfloat-abi=softfp",
+    # ARM instructions, not Thumb: frame records the stack walkers follow
+    # (r11), and the host's emulation of misaligned VFP loads and stores
+    "-marm",
+    # a static image at a fixed address
+    "-fno-pic",
+    # as on x86 and on the 64-bit guest's Darwin target (ARM Linux's char is
+    # unsigned)
+    "-fsigned-char",
+    # the guest's code paths (HALO_ARM64_GUEST names them in the port's
+    # sources: what the ILP32 guest of the Android app needs), what only the
+    # 32-bit ARM one needs, the OpenGL ES renderer's, and the app's
+    "-DHALO_ARM64_GUEST=1",
+    "-DHALO_ARM32_GUEST=1",
+    "-DHALO_GLES=1",
+    "-DHALO_ANDROID=1",
+    "-nostdinc",
+    "-fshort-wchar",
+    "-fno-stack-protector",
+    "-fno-unwind-tables",
+    "-fno-asynchronous-unwind-tables",
+    "-femulated-tls",
+    "-ffp-contract=off",
+    # the game was written for x86, where a pointer need not be aligned: no
+    # more is assumed of one than the 4 bytes of the Xbox's structures
+    # (8-byte NEON loads fault on less; the host emulates VFP's on less
+    # than 4, port/android/host/host_memory.c)
+    "-fmax-type-align=4",
+    "-O2",
+]
+# the instruction set without configure.py --android-guest-cpu: what every
+# armeabi-v7a device with NEON has
+GUEST_ARM_DEFAULT_CPU_FLAGS = ["-march=armv7-a", "-mfpu=neon"]
+
+# what differs between the two builds (configure.py --android-abi)
+ANDROID_ABIS = {
+    "arm64-v8a": {
+        "host_triple": "aarch64-linux-android",
+        "musl_arch": "arm64_32",
+        "linker_emulation": "aarch64linux",
+        "assembler_flags": "--target=aarch64-linux-android",
+    },
+    "armeabi-v7a": {
+        "host_triple": "armv7a-linux-androideabi",
+        "musl_arch": "arm",
+        "linker_emulation": "armelf_linux_eabi",
+        "assembler_flags": "--target=armv7a-unknown-linux-gnueabi -mfloat-abi=softfp -mfpu=neon",
+    },
+}
+
 # as the Linux build (tools/linux_build.py), minus what only x86 needs
 GUEST_CODE_FLAGS = [
     "-fms-extensions",
@@ -265,6 +322,10 @@ def generate_android_build(n: Writer, sln: Any) -> None:
     import json
     config: Dict[str, Any] = json.loads(config_path.read_text(encoding="utf-8"))
 
+    abi_name = getattr(sln, "android_abi", None) or "arm64-v8a"
+    abi = ANDROID_ABIS[abi_name]
+    arm32 = abi_name == "armeabi-v7a"
+
     prebuilt = ndk / "toolchains" / "llvm" / "prebuilt"
     _host_tag = os.environ.get("ANDROID_NDK_HOST_TAG", "")
     if not _host_tag:
@@ -283,9 +344,13 @@ def generate_android_build(n: Writer, sln: Any) -> None:
         _host_tag = _tags[0]
     toolchain = prebuilt / _host_tag
     sysroot_include = toolchain / "sysroot" / "usr" / "include"
-    host_cc = toolchain / "bin" / f"aarch64-linux-android{ANDROID_API}-clang"
+    host_cc = toolchain / "bin" / f"{abi['host_triple']}{ANDROID_API}-clang"
     ndk_bin = toolchain / "bin"
     guest_cc = getattr(sln, "android_guest_cc", None) or "clang"
+    guest_abi_flags = GUEST_ABI_FLAGS
+    if arm32:
+        guest_cpu = getattr(sln, "android_guest_cpu", None)
+        guest_abi_flags = GUEST_ARM_ABI_FLAGS + ([f"-mcpu={guest_cpu}"] if guest_cpu else GUEST_ARM_DEFAULT_CPU_FLAGS)
 
     guest_dir = BUILD / "guest"
     obj_dir = guest_dir / "obj"
@@ -293,14 +358,19 @@ def generate_android_build(n: Writer, sln: Any) -> None:
     libc_include = guest_dir / "libc_include"
     libc_internal = guest_dir / "libc_internal"
     gl_include = guest_dir / "gl_include"
-    arch = PORT_DIR / "guest" / "libc" / "arch" / "arm64_32"
+    arch = PORT_DIR / "guest" / "libc" / "arch" / abi["musl_arch"]
+    # the 32-bit guest's arch folder has only what differs from musl's own
+    # arm (the system calls, time_t, the thread pointer, atomics); the rest
+    # of its bits/ are musl's
+    musl_arches = [arch, MUSL_DIR / "arch" / "arm", MUSL_DIR / "arch" / "generic"] if arm32 else [
+        arch, MUSL_DIR / "arch" / "generic"]
     semantics_header = Path("build/linux/halo_msvc_semantics.h")
     platform_semantics_header = Path("build/linux/platform_msvc_semantics.h")
     prefix_header = LINUX_DIR / "include" / "halo_linux_prefix.h"
     image = BUILD / "halo_guest.elf"
     sdl_build = BUILD / "sdl3-build"
     libsdl = sdl_build / "libSDL3.so"
-    jni_dir = BUILD / "jniLibs" / "arm64-v8a"
+    jni_dir = BUILD / "jniLibs" / abi_name
     libmain = jni_dir / "libmain.so"
     assets_dir = BUILD / "assets"
     python = "$python"
@@ -309,6 +379,9 @@ def generate_android_build(n: Writer, sln: Any) -> None:
     n.variable("android_guest_cc", guest_cc)
     n.variable("android_host_cc", str(host_cc))
     n.variable("android_ndk_bin", str(ndk_bin))
+    # the ABI Gradle packages (port/android/app/build.gradle)
+    BUILD.mkdir(parents=True, exist_ok=True)
+    (BUILD / "abi.txt").write_text(abi_name + "\n", encoding="utf-8")
 
     # ---------- generated headers and sources
 
@@ -350,7 +423,8 @@ def generate_android_build(n: Writer, sln: Any) -> None:
     gl_imports = gen_dir / "gl_imports.list"
     n.rule(
         name="android_gl_stubs",
-        command=(f"{python} tools/android_gl_stubs.py {LINUX_DIR}/src/gl.h {sysroot_include}/GLES3/gl32.h "
+        command=(f"{python} tools/android_gl_stubs.py {'--same-abi ' if arm32 else ''}"
+                 f"{LINUX_DIR}/src/gl.h {sysroot_include}/GLES3/gl32.h "
                  f"{sysroot_include}/GLES2/gl2ext.h {guest_gl_c} {gl_imports}"),
         description="ANDROID GL STUBS",
     )
@@ -372,7 +446,8 @@ def generate_android_build(n: Writer, sln: Any) -> None:
     host_imports_list = PORT_DIR / "host_imports.list"
     n.rule(
         name="android_imports",
-        command=f"{python} tools/android_imports.py --host-table {host_table_c} {imports_s} $in",
+        command=(f"{python} tools/android_imports.py {'--arm ' if arm32 else ''}"
+                 f"--host-table {host_table_c} {imports_s} $in"),
         description="ANDROID IMPORTS",
     )
     n.build(outputs=[imports_s, host_table_c], rule="android_imports",
@@ -384,28 +459,35 @@ def generate_android_build(n: Writer, sln: Any) -> None:
 
     # ---------- guest compilation: C -> Darwin assembly -> ELF assembly -> object
 
+    if arm32:
+        # (ELF objects as they are)
+        guest_cc_command = f"{compile_launcher(sln)}$android_guest_cc -MMD -MF $out.d $cflags -c $in -o $out"
+    else:
+        guest_cc_command = (
+            f"{compile_launcher(sln)}$android_guest_cc -MMD -MF $out.d $cflags -S $in -o $out.darwin.s && "
+            f"{python} tools/android_asm_convert.py $out.darwin.s $out.s && "
+            f"$android_guest_cc --target=aarch64-linux-android -c $out.s -o $out")
     n.rule(
         name="android_guest_cc",
-        command=(f"{compile_launcher(sln)}$android_guest_cc -MMD -MF $out.d $cflags -S $in -o $out.darwin.s && "
-                 f"{python} tools/android_asm_convert.py $out.darwin.s $out.s && "
-                 f"$android_guest_cc --target=aarch64-linux-android -c $out.s -o $out"),
+        command=guest_cc_command,
         description="ANDROID CC $out",
         depfile="$out.d",
         deps="gcc",
     )
     n.rule(
         name="android_guest_as",
-        command="$android_guest_cc --target=aarch64-linux-android -c $in -o $out",
+        command=f"$android_guest_cc {abi['assembler_flags']} -c $in -o $out",
         description="ANDROID AS $out",
     )
 
     libc_includes = [
-        f"-isystem {libc_include}", f"-isystem {arch}", f"-isystem {MUSL_DIR}/arch/generic",
+        f"-isystem {libc_include}", *(f"-isystem {directory}" for directory in musl_arches),
         f"-isystem {MUSL_DIR}/include",
     ]
-    guest_abi = " ".join(GUEST_ABI_FLAGS + configuration_defines(sln))
+    musl_arch_includes = [f"-I{directory}" for directory in musl_arches]
+    guest_abi = " ".join(guest_abi_flags + configuration_defines(sln))
     guest_code = " ".join(GUEST_CODE_FLAGS)
-    tool_implicit = [Path("tools/android_asm_convert.py"), *generated_headers]
+    tool_implicit = [*([] if arm32 else [Path("tools/android_asm_convert.py")]), *generated_headers]
     # profile-guided optimisation with the Linux build's profile (committed,
     # or trained by the Linux build with --pgo=train): the game and platform
     # code are the same, and functions that differ simply go without
@@ -425,7 +507,7 @@ def generate_android_build(n: Writer, sln: Any) -> None:
     # musl
     musl_cflags = " ".join([
         guest_abi, "-std=c99", "-ffreestanding", "-fno-common", "-D_XOPEN_SOURCE=700", "-w",
-        f"-I{arch}", f"-I{MUSL_DIR}/arch/generic", f"-I{libc_internal}",
+        *musl_arch_includes, f"-I{libc_internal}",
         f"-I{PORT_DIR}/guest/libc/src_include", f"-I{MUSL_DIR}/src/include",
         f"-I{MUSL_DIR}/src/internal", f"-I{libc_include}", f"-I{MUSL_DIR}/include",
     ])
@@ -520,7 +602,7 @@ def generate_android_build(n: Writer, sln: Any) -> None:
     runtime_internal_cflags = " ".join([
         guest_abi, "-std=c99", "-ffreestanding", "-fno-common", "-D_XOPEN_SOURCE=700", "-D_GNU_SOURCE",
         f"-I{PORT_DIR}/guest/runtime", f"-I{PORT_DIR}/include",
-        f"-I{arch}", f"-I{MUSL_DIR}/arch/generic", f"-I{libc_internal}",
+        *musl_arch_includes, f"-I{libc_internal}",
         f"-I{PORT_DIR}/guest/libc/src_include", f"-I{MUSL_DIR}/src/include",
         f"-I{MUSL_DIR}/src/internal", f"-I{libc_include}", f"-I{MUSL_DIR}/include",
     ])
@@ -542,13 +624,19 @@ def generate_android_build(n: Writer, sln: Any) -> None:
     imports_o = obj_dir / "gen" / "imports.o"
     n.build(outputs=imports_o, rule="android_guest_as", inputs=imports_s)
     objects.append(imports_o)
+    if arm32:
+        # the run-time ABI's memory functions, which clang calls and musl's C
+        # sources do not have
+        aeabi_o = obj_dir / "runtime" / "guest_arm_aeabi.o"
+        n.build(outputs=aeabi_o, rule="android_guest_as", inputs=runtime_dir / "arm" / "guest_arm_aeabi.s")
+        objects.append(aeabi_o)
 
     # ---------- the guest image
 
     linker_script = PORT_DIR / "guest" / "guest.ld"
     n.rule(
         name="android_guest_link",
-        command=(f"$android_ndk_bin/ld.lld -m aarch64linux -static -nostdlib -T {linker_script} "
+        command=(f"$android_ndk_bin/ld.lld -m {abi['linker_emulation']} -static -nostdlib -T {linker_script} "
                  f"-Map $out.map -o $out @$out.rsp {libguestc} "
                  "$$($android_host_cc -print-libgcc-file-name)"),
         description="ANDROID LINK $out",
@@ -563,7 +651,7 @@ def generate_android_build(n: Writer, sln: Any) -> None:
         name="android_sdl3",
         command=(f"cmake -S {SDL_DIR} -B {sdl_build} -G Ninja "
                  f"-DCMAKE_TOOLCHAIN_FILE={ndk}/build/cmake/android.toolchain.cmake "
-                 f"-DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-{ANDROID_API} -DCMAKE_BUILD_TYPE=Release "
+                 f"-DANDROID_ABI={abi_name} -DANDROID_PLATFORM=android-{ANDROID_API} -DCMAKE_BUILD_TYPE=Release "
                  f"-DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF "
                  # 16 KB pages (Android 15 and later), as the host library
                  f"-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,max-page-size=16384 "
@@ -591,6 +679,8 @@ def generate_android_build(n: Writer, sln: Any) -> None:
         # (Mbed TLS's settings, as the library is built with them below: its
         # contexts are bigger with threading, and steam_crypto.c makes them)
         "-DMBEDTLS_THREADING_C", "-DMBEDTLS_THREADING_PTHREAD",
+        # (the 32-bit host: files past 2 GB, as the 64-bit one's off_t has)
+        *(["-D_FILE_OFFSET_BITS=64"] if arm32 else []),
     ])
     host_sources = sorted((PORT_DIR / "host").glob("*.c")) + [
         LINUX_DIR / "src" / "posix_files.c", LINUX_DIR / "src" / "posix_net.c",
