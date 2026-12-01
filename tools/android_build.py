@@ -16,6 +16,12 @@ ordinary 64-bit Android app. This graph builds
 
 and stages both, with the SDL3 Java sources, for the Gradle project in
 port/android/app, which ``ninja android_apk`` then assembles.
+
+With configure.py --android-abi=armeabi-v7a the same graph builds the app
+for devices whose Android is 32-bit only (port/android/README.md, "32-bit
+devices"): the guest as ordinary ARMv7-A ELF code, which is ILP32 as it is
+(no conversion), the host and SDL3 for armeabi-v7a, and the wrapper the
+app's processes start through there (port/android/host/reserve).
 """
 
 import hashlib

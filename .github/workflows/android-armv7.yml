@@ -84,6 +84,15 @@ jobs:
             ~/.gradle/wrapper
           key: gradle-${{ hashFiles('port/android/**/*.gradle*', 'port/android/gradle/wrapper/gradle-wrapper.properties') }}
 
+      # The debug key Gradle signs with, made by the first run and kept: builds
+      # signed with one key install over each other (adb install -r) and keep
+      # the app's data, the game data among it. A cache can be dropped; the
+      # ANDROID_KEYSTORE_BASE64 secret of build.yml is the lasting way.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: android-debug-keystore-armv7-1
+
       # (every unit that fails is in the log, not only the first)
       - name: Build
         run: |

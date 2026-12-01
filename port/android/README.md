@@ -8,7 +8,8 @@ The game shows its graphics with OpenGL ES 3. It plays sound through SDL3
 (AAudio). It accepts input from game controllers, for example a PlayStation
 5 DualSense on Bluetooth, and from the touchscreen (refer to "Controls").
 The app needs Android 9 (API 28) or later. It operates on 64-bit-only
-devices, for example the Pixel 9 Pro XL.
+devices, for example the Pixel 9 Pro XL. A second build is for devices whose
+Android is 32-bit only (refer to "32-bit devices").
 
 The Android build uses the platform layer of the Linux build
 (`port/linux/src`). Refer to [port/linux/README.md](../linux/README.md).
@@ -512,6 +513,97 @@ the fixed addresses:
   swap; with `busy`, the page in the fixed addresses too.
 - `adb shell setprop debug.halo.art_overlap ""`: normal operation.
 
+### 32-bit devices
+
+Some devices, mostly TVs, have a 32-bit Android (`armeabi-v7a`) on a
+processor that could execute 64-bit code: `adb shell getprop
+ro.product.cpu.abilist` then has no `arm64-v8a`, and the arm64 app does not
+install. Build the app for them with
+
+    python configure.py --android-abi=armeabi-v7a
+    ninja android_apk
+
+Add `--android-guest-cpu=<name>` (clang's `-mcpu`, for example
+`cortex-a55`) when the build is for one device: the game is then compiled
+for that processor (hardware division, the ARMv8 floating-point
+instructions) and not for every ARMv7-A processor with NEON. The APK has
+`lib/armeabi-v7a` only. Run `configure.py` again without the option for the
+arm64 build; both use `build/android`, so remove that folder's `guest`,
+`host`, `sdl3-build`, `jniLibs` and `resources` between them.
+`.github/workflows/android-armv7.yml` builds it on GitHub Actions
+(`python tools/ci_build.py android debug --android-abi=armeabi-v7a`).
+
+The port has the same two halves:
+
+- 32-bit ARM code is ILP32 already, so clang compiles the guest for
+  `armv7a-linux-gnueabi` straight to ELF objects. `ld.lld` links them with
+  the same `guest/guest.ld` at the same addresses. The guest is ARM (not
+  Thumb) code with `char` signed, as on x86.
+- The guest's C library is the same part of musl, for
+  `guest/libc/arch/arm`: musl's own `arch/arm` with the 32-bit `time_t`, the
+  thread pointer and the atomics of the 64-bit guest. Its system calls go to
+  the host with the 64-bit guest's numbers and structures
+  (`bits/syscall.h.in`), so that the host has one interface. The 32-bit
+  kernel has other numbers, so the host does each call by name there
+  (`host/host_syscall.c`, `guest_passthrough`).
+- The host and SDL3 are `armeabi-v7a` NDK code. Its floating-point arguments
+  go in the integer registers (softfp), and the guest is compiled the same
+  way: the import stubs only jump (`tools/android_imports.py --arm`), and
+  the OpenGL ES wrappers widen nothing (`tools/android_gl_stubs.py
+  --same-abi`).
+
+**The fixed addresses.** The kernel of such a device gives a process 3 GB of
+addresses. The 32-bit zygote, from which Android forks each app's process,
+has filled them from the top down to about `0x80000000` before the app runs
+anything: with its libraries, its JIT cache and the reservation for the
+WebView library. On a Hisense Fire TV (Fire OS 14) the JIT cache and the
+WebView reservation lay over `0x7fc5b000` to `0x8be5b000`. None of it can be
+taken back, and what lies where differs with each start of the device.
+
+So the processes of this build are not forked from the zygote. The APK has
+`lib/armeabi-v7a/wrap.sh` (`host/reserve/wrap.sh`): Android starts each
+process of a debuggable app through that script, as a new `app_process`
+whose address space has only its own libraries. The script names
+`libhaloreserve.so` (`host/reserve/halo_reserve.c`) in `LD_PRELOAD`, which
+reserves `0x80000000` to `0x8c000000` before the Java runtime starts. The
+host library takes the ranges from that reservation when it loads; the log
+has `took 80000000-88000000 from the reservation the process started with`.
+Android runs `wrap.sh` only for a debuggable app whose libraries are
+extracted, so both of the 32-bit build's variants (debug and release) are
+debuggable and install their libraries as files. A process takes a few
+seconds longer to start.
+
+**The guest's other memory** comes from pools of 64 MB that the kernel
+places; an allocation larger than a pool gets one of its own
+(`host/host_memory.c`). The log (`adb logcat -s halo`) names each pool.
+
+**Misaligned floating-point loads.** 32-bit ARM refuses a floating-point
+load or store (VLDR, VSTR) at an address that is not a multiple of 4, which
+x86, AArch64 and WebAssembly all accept, so nothing had checked the game's
+pointers for it. The guest is compiled to assume no more than 4-byte
+alignment of a pointer. If the game still makes such a load or store, the
+kernel sends SIGBUS and the host does it instead (`host/host_memory.c`,
+"misaligned VFP loads and stores"): the log has the first ones with their
+addresses. Each costs a signal, so a path that makes many is slow until its
+source is repaired. At start-up the host makes one such load itself, and the
+log says whether it could do it.
+
+Limits of the 32-bit build:
+
+- A shift by 32 or more gives 0 on 32-bit ARM. On x86, AArch64 and
+  WebAssembly the count wraps (a shift by 32 is a shift by 0). C leaves
+  this undefined, so code that only ever ran on those could depend on it.
+  None is known in the game.
+- Custom Edition maps need their tag data at `0x40440000`, and MCC maps a
+  window at `0x50000000`. Both were free on the Fire TV above, where ART's
+  heap ends at `0x2ac00000`; a device with a larger Java heap can have it
+  over them, and the log says so.
+- A TV lists its remote and its infrared receiver as game controllers. A
+  recognised controller (a DualShock 4, say) takes the first port, and they
+  take the others.
+- The app does not update itself: the builds the updater downloads are
+  arm64.
+
 ### OpenGL ES
 
 The renderer (`port/linux/src/d3d8_gl.c`) uses OpenGL ES 3.0, and some
@@ -579,7 +671,9 @@ The port's code tells three things apart, each its own macro, which the
 Android build defines all of (`tools/android_build.py`):
 
 - `HALO_ARM64_GUEST`: the guest's ABI (ILP32 AArch64 code in a 64-bit
-  process);
+  process; the 32-bit ARM guest defines it too, and `HALO_ARM32_GUEST` for
+  the little that differs there: the floating-point control register and the
+  frame records);
 - `HALO_GLES`: the OpenGL ES renderer;
 - `HALO_ANDROID`: the app (its display, input, files and lifecycle).
 

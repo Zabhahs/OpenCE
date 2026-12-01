@@ -69,7 +69,8 @@ python tools/ci_build.py linux release   # what CI builds
 | --- | --- | --- |
 | `HALO_ANDROID` | Android | The app: its display, input, files and lifecycle |
 | `HALO_GLES` | Android, web | The OpenGL ES renderer |
-| `HALO_ARM64_GUEST` | Android | The guest's ABI (ILP32 AArch64) |
+| `HALO_ARM64_GUEST` | Android | The guest's ABI (ILP32 AArch64; the 32-bit ARM guest of `--android-abi=armeabi-v7a` defines it too) |
+| `HALO_ARM32_GUEST` | Android, `--android-abi=armeabi-v7a` | What only the 32-bit ARM guest needs (with `HALO_ARM64_GUEST`) |
 | `HALO_WEB` | Web | The browser: its frames, storage, sockets and WebGL 2's limits (with `HALO_GLES`, not `HALO_ANDROID`) |
 | `HALO_WINDOWS` | Windows (`halo_windows_prefix.h`) | The Windows build |
 | `HALO_RELEASE` | `--release` | No assertions checked |
