@@ -762,7 +762,9 @@ def generate_android_build(n: Writer, sln: Any) -> None:
         )
         n.build(outputs=libreserve, rule="android_reserve_link", inputs=reserve_dir / "halo_reserve.c",
                 implicit=[PORT_DIR / "include" / "halo_android_abi.h"])
-        wrapper = jni_dir / "wrap.sh"
+        # (Gradle packages only libraries from jniLibs: the script goes in as
+        # a Java resource, lib/<ABI>/wrap.sh, which lands beside them)
+        wrapper = BUILD / "resources" / "lib" / abi_name / "wrap.sh"
         n.build(outputs=wrapper, rule="android_copy", inputs=reserve_dir / "wrap.sh")
         staged_wrapper = [libreserve, wrapper]
     n.build(outputs=staged_image, rule="android_copy", inputs=image)

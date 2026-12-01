@@ -43,6 +43,8 @@ android {
         main {
             java.srcDirs += new File(staged, "third_party/SDL3/android-project/app/src/main/java")
             jniLibs.srcDirs = [new File(staged, "jniLibs")]
+            // (the 32-bit build's lib/armeabi-v7a/wrap.sh, below)
+            resources.srcDirs = [new File(staged, "resources")]
             assets.srcDirs = [new File(staged, "assets")]
         }
     }
