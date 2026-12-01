@@ -443,6 +443,35 @@ static int reclaim_art_overlap(uint64_t address, uint64_t size)
 	return reclaimed;
 }
 
+/* whether all of address..address + size is in the reservation the
+armeabi-v7a build's processes start with (reserve/halo_reserve.c): mappings
+of its name, which nothing else makes */
+static int held_by_own_reservation(uint64_t address, uint64_t size)
+{
+	FILE *maps = fopen("/proc/self/maps", "r");
+	char line[512];
+	uint64_t covered = address;
+
+	if (!maps)
+		return 0;
+	while (covered < address + size && fgets(line, sizeof(line), maps))
+	{
+		unsigned long long lo, hi;
+		int name_offset = 0;
+
+		if (sscanf(line, "%llx-%llx %*s %*s %*s %*s %n", &lo, &hi, &name_offset) < 2 || !name_offset)
+			continue;
+		if (hi <= covered)
+			continue;
+		line[strcspn(line, "\n")] = '\0';
+		if (lo > covered || strcmp(line + name_offset, "[anon:" HALO_GUEST_RESERVATION_NAME "]"))
+			break;
+		covered = hi;
+	}
+	fclose(maps);
+	return covered >= address + size;
+}
+
 /* reclaim_art: the fixed ranges the guest was built for may take ART's
 idle large object space (reclaim_art_overlap); the pools, placed in free
 gaps, never do: a mapping in the way there is one ART just made, maybe live */
@@ -453,6 +482,20 @@ static int reserve(uint64_t address, uint64_t size, int reclaim_art)
 
 	if (result == (void *)address)
 		return 0;
+	if (reclaim_art && held_by_own_reservation(address, size))
+	{
+		/* (the process's own, made for this: replaced in one step, so that
+		nothing else can map there between) */
+		result = mmap((void *)address, size, PROT_NONE,
+			MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+		if (result == (void *)address)
+		{
+			host_logf(HOST_LOG_INFO, "took %08llx-%08llx from the reservation the process started with",
+				(unsigned long long)address, (unsigned long long)(address + size));
+			return 0;
+		}
+		return -1;
+	}
 	if (result != MAP_FAILED)
 	{
 		/* (a kernel older than 4.17 takes MAP_FIXED_NOREPLACE as a hint,

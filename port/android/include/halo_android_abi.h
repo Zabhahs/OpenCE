@@ -36,6 +36,12 @@ keeps its heaps low in the address space and fills it upwards */
 #define HALO_GUEST_WINDOW_BASE 0x80000000u
 #define HALO_GUEST_WINDOW_SIZE 0x08000000u
 
+/* the name of the mapping that holds the two ranges above from the start of
+a process of the armeabi-v7a build, until the host takes them
+(port/android/host/reserve/halo_reserve.c; "[anon:<name>]" in
+/proc/self/maps) */
+#define HALO_GUEST_RESERVATION_NAME "halo guest addresses"
+
 #define HALO_GUEST_MAGIC 0x4f4c4148u /* 'HALO' */
 #define HALO_GUEST_ABI_VERSION 2
 

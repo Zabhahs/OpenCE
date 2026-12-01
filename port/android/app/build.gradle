@@ -52,9 +52,12 @@ android {
         noCompress += ["elf"]
     }
 
+    // The 32-bit build's processes start through wrap.sh, beside its
+    // libraries (port/android/host/reserve): Android looks for it in the
+    // folder the libraries are extracted to, and only for a debuggable app.
     packaging {
         jniLibs {
-            useLegacyPackaging false
+            useLegacyPackaging = (haloAbi == "armeabi-v7a")
         }
     }
 
@@ -80,6 +83,8 @@ android {
             signingConfig signingKey ? signingConfigs.halo : signingConfigs.debug
         }
         release {
+            // (the 32-bit build: for its wrap.sh, above)
+            debuggable = (haloAbi == "armeabi-v7a")
             minifyEnabled false
             signingConfig signingKey ? signingConfigs.halo : signingConfigs.debug
         }

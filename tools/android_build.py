@@ -748,6 +748,23 @@ def generate_android_build(n: Writer, sln: Any) -> None:
     staged_image = assets_dir / "halo_guest.elf"
     n.rule(name="android_copy", command="cp $in $out", description="ANDROID STAGE $out")
     n.build(outputs=staged_sdl, rule="android_copy", inputs=libsdl)
+    # the 32-bit build's processes start through a wrapper that reserves the
+    # guest's fixed addresses first (port/android/host/reserve)
+    staged_wrapper: List[Path] = []
+    if arm32:
+        reserve_dir = PORT_DIR / "host" / "reserve"
+        libreserve = jni_dir / "libhaloreserve.so"
+        n.rule(
+            name="android_reserve_link",
+            command=(f"$android_host_cc -O2 -fPIC -Wall -shared -I{PORT_DIR}/include -o $out $in "
+                     "-Wl,-z,max-page-size=16384 -Wl,--no-undefined"),
+            description="ANDROID HOST LINK $out",
+        )
+        n.build(outputs=libreserve, rule="android_reserve_link", inputs=reserve_dir / "halo_reserve.c",
+                implicit=[PORT_DIR / "include" / "halo_android_abi.h"])
+        wrapper = jni_dir / "wrap.sh"
+        n.build(outputs=wrapper, rule="android_copy", inputs=reserve_dir / "wrap.sh")
+        staged_wrapper = [libreserve, wrapper]
     n.build(outputs=staged_image, rule="android_copy", inputs=image)
     # internet play's MQTT brokers, in the APK: the app writes them beside
     # config.toml (port/android/host/host_main.c)
@@ -756,7 +773,8 @@ def generate_android_build(n: Writer, sln: Any) -> None:
     # Include MCC's decoder notice in the APK as well as the release archive.
     staged_bcdec_license = assets_dir / "bcdec-LICENSE.txt"
     n.build(outputs=staged_bcdec_license, rule="android_copy", inputs=Path("port/third_party/bcdec/LICENSE"))
-    n.build(outputs="android", rule="phony", inputs=[libmain, staged_sdl, staged_image, staged_brokers, staged_bcdec_license])
+    n.build(outputs="android", rule="phony", inputs=[libmain, staged_sdl, staged_image, staged_brokers,
+                                                     staged_bcdec_license, *staged_wrapper])
 
     apk = PORT_DIR / "app" / "build" / "outputs" / "apk" / "debug" / "app-debug.apk"
     sdl_android_mouse_listener = SDL_DIR / SDL_ANDROID_MOUSE_LISTENER
@@ -768,7 +786,7 @@ def generate_android_build(n: Writer, sln: Any) -> None:
         description="ANDROID GRADLE $out",
         pool="console",
     )
-    n.build(outputs=apk, rule="android_gradle", inputs=[libmain, staged_sdl, staged_image, staged_brokers],
+    n.build(outputs=apk, rule="android_gradle", inputs=[libmain, staged_sdl, staged_image, staged_brokers, *staged_wrapper],
             implicit=[sdl_android_mouse_listener])
     n.build(outputs="android_apk", rule="phony", inputs=apk)
     n.newline()
