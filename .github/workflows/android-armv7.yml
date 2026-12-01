@@ -29,7 +29,7 @@ on:
         default: debug
 
 concurrency:
-  group: android-armv7-${{ github.ref }}-${{ inputs.abi || 'armeabi-v7a' }}
+  group: android-armv7-${{ github.ref }}-${{ inputs.abi || 'armeabi-v7a' }}-${{ inputs.config || 'debug' }}
   cancel-in-progress: true
 
 permissions:
