@@ -9,7 +9,7 @@ assembly for its own arm, which the guest's C library does not build
 
 The unwinder's personality routines are named by objects compiled with
 unwind tables (the NDK's compiler-rt builtins); nothing unwinds the guest,
-and its image has no tables (guest.ld).
+and its image has no tables (guest_arm.ld).
 */
 
 	.syntax unified

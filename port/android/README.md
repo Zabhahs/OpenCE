@@ -537,8 +537,8 @@ The port has the same two halves:
 
 - 32-bit ARM code is ILP32 already, so clang compiles the guest for
   `armv7a-linux-gnueabi` straight to ELF objects. `ld.lld` links them with
-  the same `guest/guest.ld` at the same addresses. The guest is ARM (not
-  Thumb) code with `char` signed, as on x86.
+  `guest/guest_arm.ld`, the same layout at the same addresses. The guest is
+  ARM (not Thumb) code with `char` signed, as on x86.
 - The guest's C library is the same part of musl, for
   `guest/libc/arch/arm`: musl's own `arch/arm` with the 32-bit `time_t`, the
   thread pointer and the atomics of the 64-bit guest. Its system calls go to
