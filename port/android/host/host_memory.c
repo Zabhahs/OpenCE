@@ -1274,8 +1274,13 @@ static int emulate_unaligned_vfp(siginfo_t *information, ucontext_t *ucontext)
 the handler can do it; says in the log what will become of the guest's. */
 void host_unaligned_initialize(void)
 {
-	static const unsigned char bytes[8] = { 0, 0x78, 0x56, 0x34, 0x12, 0, 0, 0 };
-	uint32_t value = host_unaligned_probe(bytes + 1);
+	/* (aligned, so that its second byte is not) */
+	static const union
+	{
+		uint32_t aligned[2];
+		unsigned char bytes[8];
+	} data = { .bytes = { 0, 0x78, 0x56, 0x34, 0x12, 0, 0, 0 } };
+	uint32_t value = host_unaligned_probe(data.bytes + 1);
 
 	if (unaligned_probe_result && value == 0x12345678)
 		host_logf(HOST_LOG_INFO, "misaligned VFP loads and stores: done by the host (the kernel reports the pc %s the instruction)",

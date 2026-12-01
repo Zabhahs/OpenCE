@@ -100,3 +100,12 @@ void backtrace_symbols_fd(void *const *frames, int size, int fd)
 	(void)size;
 	(void)fd;
 }
+
+#ifdef __arm__
+/* MSVC's compiler barrier (source/scenario/scenario.c), an intrinsic clang
+has on x86 and AArch64 and not for 32-bit ARM (as port/web/src/web_stubs.c) */
+void _ReadWriteBarrier(void)
+{
+	__atomic_signal_fence(__ATOMIC_SEQ_CST);
+}
+#endif
