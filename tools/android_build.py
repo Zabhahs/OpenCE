@@ -116,7 +116,8 @@ GUEST_ARM_ABI_FLAGS = [
     "--target=armv7a-unknown-linux-gnueabi",
     "-mfloat-abi=softfp",
     # ARM instructions, not Thumb: frame records the stack walkers follow
-    # (r11), and the host's emulation of misaligned VFP loads and stores
+    # (r11), and the instructions the host does for the guest at misaligned
+    # addresses
     "-marm",
     # a static image at a fixed address
     "-fno-pic",
@@ -139,9 +140,13 @@ GUEST_ARM_ABI_FLAGS = [
     "-ffp-contract=off",
     # the game was written for x86, where a pointer need not be aligned: no
     # more is assumed of one than the 4 bytes of the Xbox's structures
-    # (8-byte NEON loads fault on less; the host emulates VFP's on less
-    # than 4, port/android/host/host_memory.c)
+    # (NEON's aligned loads fault on less). Loads and stores of several
+    # words or of floating-point registers fault on less than 4: each
+    # variable gets a section, which the linker script aligns
+    # (guest/guest_arm.ld), and the host does the ones still made
+    # (port/android/host/host_memory.c)
     "-fmax-type-align=4",
+    "-fdata-sections",
     "-O2",
 ]
 # the instruction set without configure.py --android-guest-cpu: what every
@@ -154,12 +159,14 @@ ANDROID_ABIS = {
         "host_triple": "aarch64-linux-android",
         "musl_arch": "arm64_32",
         "linker_emulation": "aarch64linux",
+        "linker_script": "guest.ld",
         "assembler_flags": "--target=aarch64-linux-android",
     },
     "armeabi-v7a": {
         "host_triple": "armv7a-linux-androideabi",
         "musl_arch": "arm",
         "linker_emulation": "armelf_linux_eabi",
+        "linker_script": "guest_arm.ld",
         "assembler_flags": "--target=armv7a-unknown-linux-gnueabi -mfloat-abi=softfp -mfpu=neon",
     },
 }
@@ -639,7 +646,7 @@ def generate_android_build(n: Writer, sln: Any) -> None:
 
     # ---------- the guest image
 
-    linker_script = PORT_DIR / "guest" / "guest.ld"
+    linker_script = PORT_DIR / "guest" / abi["linker_script"]
     n.rule(
         name="android_guest_link",
         command=(f"$android_ndk_bin/ld.lld -m {abi['linker_emulation']} -static -nostdlib -T {linker_script} "

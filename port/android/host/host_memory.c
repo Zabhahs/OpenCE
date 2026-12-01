@@ -26,9 +26,9 @@ addresses rather than of low ones: the kernel leaves it 3 GB for ART's heap,
 the libraries, the GPU driver's mappings and the guest. The pools are
 smaller there and the kernel places them, an allocation larger than a pool
 gets one of its own (given back when it is freed), and the SIGBUS handler
-performs the guest's VFP loads and stores at addresses that are not
-multiples of 4, which 32-bit ARM refuses and the game, written for x86,
-may make.
+does the guest's loads and stores of several words or of floating-point
+registers at addresses that are not multiples of 4, which 32-bit ARM
+refuses and the game, written for x86, may make.
 */
 
 #include "host.h"
@@ -1170,17 +1170,19 @@ static void segv_handler(int signal_number, siginfo_t *information, void *contex
 }
 
 #ifdef __arm__
-/* ---------- misaligned VFP loads and stores (32-bit ARM)
+/* ---------- misaligned loads and stores (32-bit ARM)
 
-A 32-bit ARM processor loads and stores words at any address, but refuses
-its floating-point registers' loads and stores (VLDR, VSTR) at one that is
-not a multiple of 4. The kernel repairs the like for the integer registers'
-multiple loads and stores, and sends SIGBUS for these. The game was written
-for x86, which has no such rule, and nothing checked its pointers for it on
-the other ports (AArch64 and WebAssembly have none either). So the host
-does a guest's such load or store here, on the registers the kernel saved
-for the handler, and goes on after it. Each costs a signal: the first ones
-are logged with their addresses, for the source to be repaired if a path
+A 32-bit ARM processor loads and stores a word at any address, but refuses
+the instructions that move two or more words (LDRD, STRD, LDM, STM) and
+those of its floating-point registers (VLDR, VSTR, VLDM, VSTM) at an
+address that is not a multiple of 4: the kernel sends SIGBUS. The game was
+written for x86, which has no such rule, and nothing checked its pointers
+for it on the other ports (AArch64 and WebAssembly have none either): a
+structure packed to its Xbox size can start at any address, and a pointer
+to one of its members be passed on as an ordinary one. So the host does a
+guest's such load or store here, on the registers the kernel saved for the
+handler, and goes on after it. Each costs a signal: the first ones are
+logged with their addresses, for the source to be repaired if a path
 proves hot.
 
 Only ARM (not Thumb) instructions of the guest image are done: the guest is
@@ -1199,8 +1201,11 @@ struct vfp_frame
 	unsigned long status;
 };
 
-/* a VFP load from address, in ARM code: host_unaligned_initialize's probe */
-uint32_t host_unaligned_probe(const void *address);
+/* copies 32 bytes from source to destination with one of each kind of
+instruction, in ARM code: host_unaligned_initialize's probe, which gives it
+addresses that are not multiples of 4 */
+void host_unaligned_probe(const void *source, void *destination);
+extern const char host_unaligned_probe_end[];
 __asm__(
 	"	.text\n"
 	"	.arm\n"
@@ -1210,16 +1215,29 @@ __asm__(
 	"	.type host_unaligned_probe,%function\n"
 	"host_unaligned_probe:\n"
 	"	vldr s0, [r0]\n"
-	"	vmov r0, s0\n"
+	"	vstr s0, [r1]\n"
+	"	ldrd r2, r3, [r0, #4]\n"
+	"	strd r2, r3, [r1, #4]\n"
+	"	add r0, r0, #12\n"
+	"	add r1, r1, #12\n"
+	"	ldm r0!, {r2, r3, r12}\n"
+	"	stm r1!, {r2, r3, r12}\n"
+	"	vldr d0, [r0]\n"
+	"	vstr d0, [r1]\n"
 	"	bx lr\n"
+	"	.globl host_unaligned_probe_end\n"
+	"	.hidden host_unaligned_probe_end\n"
+	"host_unaligned_probe_end:\n"
 	"	.size host_unaligned_probe, .-host_unaligned_probe\n"
 	"	.thumb\n");
 
-/* whether the kernel reports such a fault with the pc already past the
-instruction (its fix-up code moves the pc on before it finds that it does
-not know the instruction); found by host_unaligned_initialize */
-static int unaligned_pc_is_past;
-static volatile int unaligned_probe_result;
+/* what the probe found: the signals the handler did, and whether one could
+not be done */
+static volatile int unaligned_probe_done, unaligned_probe_failed;
+/* whether the kernel reported a fault with the pc already past the
+instruction (its own repair moves the pc on before it finds that it does
+not know the instruction) */
+static volatile int unaligned_pc_was_past;
 static volatile unsigned long unaligned_count;
 
 static struct vfp_frame *vfp_frame_of(ucontext_t *ucontext)
@@ -1237,120 +1255,248 @@ static struct vfp_frame *vfp_frame_of(ucontext_t *ucontext)
 	return NULL;
 }
 
-/* whether instruction is a VLDR or VSTR whose address, with these
-registers and itself at pc, is address */
-static int unaligned_vfp_matches(uint32_t instruction, uint32_t pc, const struct sigcontext *registers, uint32_t address)
+static uint32_t unaligned_register(const struct sigcontext *registers, uint32_t number, uint32_t pc)
 {
-	const unsigned long *r = &registers->arm_r0;
-	uint32_t base_register = (instruction >> 16) & 15;
-	uint32_t base = base_register == 15 ? (pc & ~3u) + 8 : (uint32_t)r[base_register];
-	uint32_t offset = (instruction & 0xff) << 2;
-
-	/* cond 1101 U D 0 L Rn Vd 101 size imm8 */
-	if ((instruction & 0x0f200e00) != 0x0d000a00 || (instruction >> 28) == 15)
-		return 0;
-	return ((instruction & (1u << 23)) ? base + offset : base - offset) == address;
+	/* (the pc reads as the instruction's address and 8) */
+	return number == 15 ? pc + 8 : (uint32_t)(&registers->arm_r0)[number];
 }
 
-static int emulate_unaligned_vfp(siginfo_t *information, ucontext_t *ucontext)
+/* Does the instruction at pc, if it is one of those above and its first
+address is the misaligned one the kernel reported: 1 and the registers as
+the instruction leaves them (the pc after it), else 0 and nothing changed.
+kind names it for the log. */
+static int unaligned_do(uint32_t instruction, uint32_t pc, struct sigcontext *registers, ucontext_t *ucontext,
+	uint32_t fault, const char **kind)
+{
+	unsigned long *r = &registers->arm_r0;
+	uint32_t base_register = (instruction >> 16) & 15;
+	uint32_t base = unaligned_register(registers, base_register, pc);
+	int up = (instruction >> 23) & 1, pre = (instruction >> 24) & 1, write_back = (instruction >> 21) & 1;
+	int load = (instruction >> 20) & 1;
+	uint32_t address, size, index;
+
+	if ((instruction >> 28) == 15)
+		return 0;
+	if ((instruction & 0x0e000e00) == 0x0c000a00)
+	{
+		/* VLDR, VSTR (cond 1101 U D 0 L Rn Vd 101 size imm8) and VLDM,
+		VSTM (cond 110 P U D W L Rn Vd 101 size imm8): imm8 words */
+		struct vfp_frame *vfp = vfp_frame_of(ucontext);
+		int is_double = (instruction >> 8) & 1;
+		uint32_t words = instruction & 0xff;
+		uint32_t first = is_double ? ((((instruction >> 22) & 1) << 4) | ((instruction >> 12) & 15)) * 2 :
+			(((instruction >> 12) & 15) << 1) | ((instruction >> 22) & 1);
+		char *values;
+
+		if (!vfp)
+			return 0;
+		if (pre && !write_back)
+		{
+			if (base_register == 15)
+				base &= ~3u;
+			address = up ? base + words * 4 : base - words * 4;
+			words = is_double ? 2 : 1;
+			*kind = load ? "VLDR" : "VSTR";
+		}
+		else
+		{
+			/* (increment after, or decrement before with write-back; the
+			FLDMX forms, of an odd count, are not made by compilers) */
+			if (pre == up || base_register == 15 || !words || (is_double && (words & 1)))
+				return 0;
+			address = up ? base : base - words * 4;
+			*kind = load ? "VLDM" : "VSTM";
+		}
+		size = words * 4;
+		if (first + words > 64 || !(address & 3) || fault < address || fault - address >= size)
+			return 0;
+		/* (single-precision register n is half n of the doubles' array) */
+		values = (char *)vfp->registers + first * 4;
+		if (load)
+			memcpy(values, (const void *)(uintptr_t)address, size);
+		else
+			memcpy((void *)(uintptr_t)address, values, size);
+		if (!(pre && !write_back) && write_back)
+			r[base_register] = up ? base + size : base - size;
+		registers->arm_pc = pc + 4;
+		return 1;
+	}
+	if ((instruction & 0x0e1000d0) == 0x000000d0)
+	{
+		/* LDRD (cond 000 P U I W 0 Rn Rt .... 1101 ....) and STRD (1111) */
+		uint32_t target = (instruction >> 12) & 15;
+		uint32_t offset = (instruction & (1u << 22)) ? ((instruction >> 4) & 0xf0) | (instruction & 15) :
+			unaligned_register(registers, instruction & 15, pc);
+		uint32_t moved, values[2];
+
+		load = !((instruction >> 5) & 1);
+		/* (an odd first register, the pc or the base among them, and a pc
+		base with write-back have no defined meaning) */
+		if ((target & 1) || target >= 14 || (!(instruction & (1u << 22)) && (instruction & 0xf00)))
+			return 0;
+		if (base_register == 15)
+			base &= ~3u;
+		moved = up ? base + offset : base - offset;
+		address = pre ? moved : base;
+		if ((!pre || write_back) && (base_register == 15 || base_register == target || base_register == target + 1))
+			return 0;
+		if (!(address & 3) || fault < address || fault - address >= 8)
+			return 0;
+		*kind = load ? "LDRD" : "STRD";
+		if (load)
+		{
+			memcpy(values, (const void *)(uintptr_t)address, 8);
+			r[target] = values[0];
+			r[target + 1] = values[1];
+		}
+		else
+		{
+			values[0] = (uint32_t)r[target];
+			values[1] = (uint32_t)r[target + 1];
+			memcpy((void *)(uintptr_t)address, values, 8);
+		}
+		if (!pre || write_back)
+			r[base_register] = moved;
+		registers->arm_pc = pc + 4;
+		return 1;
+	}
+	if ((instruction & 0x0e400000) == 0x08000000)
+	{
+		/* LDM, STM (cond 100 P U 0 W L Rn registers), with the lowest
+		register at the lowest address */
+		uint32_t list = instruction & 0xffff, count = (uint32_t)__builtin_popcount(list);
+		uint32_t values[16], used = 0;
+
+		/* (the pc stored, or loaded with others left to the processor's
+		rules, and a base that is the pc, are not made by compilers for data) */
+		if (!count || base_register == 15 || (list & 0x8000))
+			return 0;
+		size = count * 4;
+		address = up ? (pre ? base + 4 : base) : (pre ? base - size : base - size + 4);
+		if (!(address & 3) || fault < address || fault - address >= size)
+			return 0;
+		if (write_back && (list & (1u << base_register)))
+			return 0;
+		*kind = load ? "LDM" : "STM";
+		if (load)
+		{
+			memcpy(values, (const void *)(uintptr_t)address, size);
+			for (index = 0; index < 15; index++)
+			{
+				if (list & (1u << index))
+					r[index] = values[used++];
+			}
+		}
+		else
+		{
+			for (index = 0; index < 15; index++)
+			{
+				if (list & (1u << index))
+					values[used++] = (uint32_t)r[index];
+			}
+			memcpy((void *)(uintptr_t)address, values, size);
+		}
+		if (write_back)
+			r[base_register] = up ? base + size : base - size;
+		registers->arm_pc = pc + 4;
+		return 1;
+	}
+	return 0;
+}
+
+static int in_unaligned_probe(uint32_t pc)
+{
+	return pc >= (uint32_t)(uintptr_t)host_unaligned_probe && pc <= (uint32_t)(uintptr_t)host_unaligned_probe_end;
+}
+
+static int emulate_unaligned(siginfo_t *information, ucontext_t *ucontext)
 {
 	struct sigcontext *registers = (struct sigcontext *)&ucontext->uc_mcontext;
 	uint32_t address = (uint32_t)(uintptr_t)information->si_addr;
 	uint32_t pc = registers->arm_pc;
-	uint32_t at = 0, instruction = 0;
-	struct vfp_frame *vfp;
-	int probe, is_double, load;
-	uint32_t number;
+	const char *kind = "?";
+	int probe = in_unaligned_probe(pc);
+	uint32_t at;
 
 	if (information->si_code != BUS_ADRALN || (registers->arm_cpsr & 0x20) || (pc & 3) || !(address & 3))
 		return 0;
-	probe = pc >= (uint32_t)(uintptr_t)host_unaligned_probe && pc < (uint32_t)(uintptr_t)host_unaligned_probe + 12;
-	if (!probe && !(pc >= host_image.base + 4 && pc < host_image.end))
+	if (!probe && !(pc >= host_image.base + 4 && pc <= host_image.end))
 		return 0;
+	/* the instruction the kernel names, or the one before it if the kernel
+	moved the pc on */
+	at = pc;
+	if ((probe ? pc == (uint32_t)(uintptr_t)host_unaligned_probe_end : pc >= host_image.end) ||
+		!unaligned_do(*(const uint32_t *)(uintptr_t)at, at, registers, ucontext, address, &kind))
+	{
+		at = pc - 4;
+		if ((probe && at < (uint32_t)(uintptr_t)host_unaligned_probe) ||
+			!unaligned_do(*(const uint32_t *)(uintptr_t)at, at, registers, ucontext, address, &kind))
+			return 0;
+		unaligned_pc_was_past = 1;
+	}
 	if (probe)
 	{
-		/* the first one, made to learn where the kernel leaves the pc */
-		unaligned_pc_is_past = pc != (uint32_t)(uintptr_t)host_unaligned_probe;
-	}
-	at = unaligned_pc_is_past ? pc - 4 : pc;
-	instruction = *(const uint32_t *)(uintptr_t)at;
-	if (!unaligned_vfp_matches(instruction, at, registers, address))
-		return 0;
-	vfp = vfp_frame_of(ucontext);
-	if (!vfp)
-		return 0;
-	is_double = (instruction >> 8) & 1;
-	load = (instruction >> 20) & 1;
-	if (is_double)
-	{
-		number = (((instruction >> 22) & 1) << 4) | ((instruction >> 12) & 15);
-		if (load)
-			memcpy(&vfp->registers[number], (const void *)(uintptr_t)address, 8);
-		else
-			memcpy((void *)(uintptr_t)address, &vfp->registers[number], 8);
-	}
-	else
-	{
-		number = (((instruction >> 12) & 15) << 1) | ((instruction >> 22) & 1);
-		if (load)
-			memcpy((char *)&vfp->registers[number >> 1] + 4 * (number & 1), (const void *)(uintptr_t)address, 4);
-		else
-			memcpy((void *)(uintptr_t)address, (const char *)&vfp->registers[number >> 1] + 4 * (number & 1), 4);
-	}
-	registers->arm_pc = at + 4;
-	if (probe)
-	{
-		unaligned_probe_result = 1;
+		unaligned_probe_done++;
 	}
 	else
 	{
 		unsigned long count = __sync_add_and_fetch(&unaligned_count, 1);
 
 		if (count <= 32 || (count & (count - 1)) == 0)
-			host_logf(HOST_LOG_WARN, "misaligned VFP %s at %08x of address %08x done by the host (%lu so far)",
-				load ? "load" : "store", at, address, count);
+			host_logf(HOST_LOG_WARN, "misaligned %s at %08x of address %08x done by the host (%lu so far)",
+				kind, at, address, count);
 	}
 	return 1;
 }
 
-/* Makes one misaligned load, to learn how the kernel reports it and whether
-the handler can do it; says in the log what will become of the guest's. */
+/* Makes one misaligned load and store of each kind, to learn whether the
+processor and the kernel do them and whether the handler can; says in the
+log what will become of the guest's. */
 void host_unaligned_initialize(void)
 {
-	/* (aligned, so that its second byte is not) */
-	static const union
+	/* (aligned, so that their second bytes are not) */
+	static union
 	{
-		uint32_t aligned[2];
-		unsigned char bytes[8];
-	} data = { .bytes = { 0, 0x78, 0x56, 0x34, 0x12, 0, 0, 0 } };
-	uint32_t value = host_unaligned_probe(data.bytes + 1);
+		uint32_t aligned[10];
+		unsigned char bytes[40];
+	} source, destination;
+	int index;
 
-	if (unaligned_probe_result && value == 0x12345678)
-		host_logf(HOST_LOG_INFO, "misaligned VFP loads and stores: done by the host (the kernel reports the pc %s the instruction)",
-			unaligned_pc_is_past ? "past" : "at");
-	else if (value == 0x12345678)
-		host_logf(HOST_LOG_INFO, "misaligned VFP loads and stores: done by the processor or the kernel");
+	for (index = 0; index < 40; index++)
+	{
+		source.bytes[index] = (unsigned char)(0x41 + index);
+		destination.bytes[index] = 0;
+	}
+	host_unaligned_probe(source.bytes + 1, destination.bytes + 1);
+	if (!unaligned_probe_failed && !memcmp(source.bytes + 1, destination.bytes + 1, 32) && !destination.bytes[0] &&
+		!destination.bytes[33])
+	{
+		host_logf(HOST_LOG_INFO, "misaligned loads and stores: %d of the probe's 8 done by the host%s, the others by the "
+			"processor or the kernel", unaligned_probe_done,
+			unaligned_pc_was_past ? " (the kernel reports the pc past the instruction)" : "");
+	}
 	else
-		host_logf(HOST_LOG_WARN, "misaligned VFP loads and stores: not available (the probe read %08x)", value);
+	{
+		host_logf(HOST_LOG_WARN, "misaligned loads and stores: the probe failed (%d done by the host, %s); a guest's "
+			"will end the game", unaligned_probe_done, unaligned_probe_failed ? "one could not be" : "a wrong result");
+	}
 }
 #endif
 
 static void bus_handler(int signal_number, siginfo_t *information, void *context)
 {
 #ifdef __arm__
-	if (emulate_unaligned_vfp(information, context))
+	if (emulate_unaligned(information, context))
 		return;
 	{
-		/* the probe, if the handler could not do its load: return from it
-		with a value that says so, rather than end the app at its start */
+		/* the probe, if the handler could not do an instruction of it:
+		return from it, rather than end the app at its start */
 		ucontext_t *ucontext = context;
 		struct sigcontext *registers = (struct sigcontext *)&ucontext->uc_mcontext;
-		uint32_t pc = registers->arm_pc;
 
-		if (pc >= (uint32_t)(uintptr_t)host_unaligned_probe && pc < (uint32_t)(uintptr_t)host_unaligned_probe + 12 &&
-			!(registers->arm_cpsr & 0x20))
+		if (in_unaligned_probe(registers->arm_pc) && !(registers->arm_cpsr & 0x20))
 		{
-			registers->arm_r0 = 0xbad0bad0;
+			unaligned_probe_failed = 1;
 			registers->arm_pc = registers->arm_lr & ~1ul;
 			if (registers->arm_lr & 1)
 				registers->arm_cpsr |= 0x20;

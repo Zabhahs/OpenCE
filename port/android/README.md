@@ -577,16 +577,29 @@ seconds longer to start.
 places; an allocation larger than a pool gets one of its own
 (`host/host_memory.c`). The log (`adb logcat -s halo`) names each pool.
 
-**Misaligned floating-point loads.** 32-bit ARM refuses a floating-point
-load or store (VLDR, VSTR) at an address that is not a multiple of 4, which
-x86, AArch64 and WebAssembly all accept, so nothing had checked the game's
-pointers for it. The guest is compiled to assume no more than 4-byte
-alignment of a pointer. If the game still makes such a load or store, the
-kernel sends SIGBUS and the host does it instead (`host/host_memory.c`,
-"misaligned VFP loads and stores"): the log has the first ones with their
-addresses. Each costs a signal, so a path that makes many is slow until its
-source is repaired. At start-up the host makes one such load itself, and the
-log says whether it could do it.
+**Misaligned loads and stores.** 32-bit ARM loads and stores a word at any
+address, but refuses the instructions that move several words (LDRD, STRD,
+LDM, STM) and those of its floating-point registers (VLDR, VSTR, VLDM,
+VSTM) at an address that is not a multiple of 4. x86, AArch64 and
+WebAssembly accept them, so nothing had checked the game's pointers for it,
+and the kernel of the Fire TV above sends SIGBUS for each. Three things
+keep the game from them:
+
+- The guest is compiled to assume no more than 4-byte alignment of a
+  pointer (`-fmax-type-align=4`).
+- A structure packed to its Xbox size (`#pragma pack`) has no alignment of
+  its own, so a variable of one could start at any address. Each variable
+  has a section of its own (`-fdata-sections`), which `guest/guest_arm.ld`
+  starts at a multiple of 16.
+- If the game still makes such a load or store, the host does it in its
+  SIGBUS handler (`host/host_memory.c`, "misaligned loads and stores") and
+  the game goes on. The log has the first ones with their addresses
+  (`misaligned VLDR at ... done by the host`). Each costs a signal, so a
+  path that makes many is slow until its source is repaired.
+
+At start-up the host makes one of each kind itself, and the log says how
+many it did: `misaligned loads and stores: 8 of the probe's 8 done by the
+host`.
 
 Limits of the 32-bit build:
 
