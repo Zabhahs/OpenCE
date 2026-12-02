@@ -75,6 +75,7 @@ skips opening a device; audio.channels chooses stereo or 5.1
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sched.h>
 
 #define OUTPUT_RATE 48000
 #define OUTPUT_CHANNELS 2 /* the stereo mix's, and the reverb's outputs */
@@ -102,6 +103,8 @@ struct sdl_stream
 	/* must be first: in C an IDirectSoundStream is just { lpVtbl } */
 	IDirectSoundStream object;
 	struct sdl_stream *next;
+	/* the last mix that mixed it (mix) */
+	unsigned long mixed_pass;
 	ULONG reference_count;
 	LPFNXMEDIAOBJECTCALLBACK callback;
 	LPVOID context;
@@ -199,6 +202,56 @@ struct sdl_stream
 static pthread_mutex_t mixer_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct sdl_stream *streams;
 
+/* The mixer holds mixer_lock while it mixes, which is most of the time on a
+slow processor (the HRTF and the resampler: 13 of every 21 ms on a
+Cortex-A55), and the game's thread takes the lock for every DirectSound
+call it makes: left at that, the game waits for the mix to end, every
+frame. So a thread that finds the lock taken says that it waits
+(mixer_waiting), and the mixer, between two voices, gives the lock up until
+no thread waits any more (mixer_hand_over): a wait is then one voice's mix
+long at most. What is mixed is the same; a change the game makes during a
+mix now reaches the voices not yet mixed in it, one mix sooner.
+debug.mixer_handoff (mixer_handoff, read when the sound starts) turns this
+off, to compare. */
+static volatile int mixer_waiting;
+static int mixer_handoff = 1;
+static unsigned long mix_pass;
+/* the waits since dsound_mixer_wait_statistics last asked (under the lock) */
+static unsigned long mixer_wait_count, mixer_wait_microseconds, mixer_wait_longest;
+
+static void mixer_lock_take(void)
+{
+	struct timespec start, end;
+	unsigned long microseconds;
+
+	if (pthread_mutex_trylock(&mixer_lock) == 0)
+		return;
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	__atomic_fetch_add(&mixer_waiting, 1, __ATOMIC_SEQ_CST);
+	pthread_mutex_lock(&mixer_lock);
+	__atomic_fetch_sub(&mixer_waiting, 1, __ATOMIC_SEQ_CST);
+	clock_gettime(CLOCK_MONOTONIC, &end);
+	microseconds = (unsigned long)((end.tv_sec - start.tv_sec) * 1000000L + (end.tv_nsec - start.tv_nsec) / 1000);
+	mixer_wait_count++;
+	mixer_wait_microseconds += microseconds;
+	if (microseconds > mixer_wait_longest)
+		mixer_wait_longest = microseconds;
+}
+
+/* (the mixer's, with the lock: whether it gave the lock to another thread) */
+static BOOL mixer_hand_over(void)
+{
+	if (!mixer_handoff || !__atomic_load_n(&mixer_waiting, __ATOMIC_SEQ_CST))
+		return FALSE;
+	pthread_mutex_unlock(&mixer_lock);
+	/* (the unlock woke a waiting thread; until it, and any other, has the
+	lock, taking it again here could win it back from them) */
+	while (__atomic_load_n(&mixer_waiting, __ATOMIC_SEQ_CST))
+		sched_yield();
+	pthread_mutex_lock(&mixer_lock);
+	return TRUE;
+}
+
 /* the listener, in DirectSound's left-handed +y up space */
 static struct
 {
@@ -282,6 +335,84 @@ static float flush_denormal(float value)
 {
 	return fabsf(value) < 1.0e-20f ? 0.0f : value;
 }
+
+/* ---------- vectors
+
+On the 32-bit ARM guest (a Cortex-A55, where the mixer took two thirds of a
+core) the mixer's two hottest loops have a second form: the HRTF's frames in
+vectors of four floats (hrtf_process_vectors), and a voice's frames once its
+ramp is over with what no longer changes worked out once (mix_voice). Both
+must give the bits the loops beside them give, which every other port still
+runs, so:
+	- a vector's lanes are things those loops work out one by one and keep
+	  apart (the HRTF's low passes, or four frames of a mix), never the
+	  terms of one sum: each lane does the same operations in the same
+	  order, and nothing is fused (-ffp-contract=off);
+	- nothing is left out unless it is shown, at run time and bit for bit,
+	  to change nothing (mixer_float_same).
+tools/test_audio_vector.py compiles the mixer both ways on a PC
+(HALO_AUDIO_VECTOR_TEST turns this form on there) and compares their output
+bit for bit. One difference is the processor's, not the code's: NEON in
+32-bit ARM code takes a denormal for 0 and gives 0 for one, where the scalar
+instructions work them out. Those are under 1.2e-38 (-758 dB), and the
+resampler's vectors (resampler_dot) are NEON's on the guest already.
+
+The vectors are the compiler's own, as the guest has no <arm_neon.h>
+(-nostdinc), and are loaded and stored as bytes: the guest's pointers are
+taken to be aligned to 4 bytes and no more (-fmax-type-align=4), where an
+aligned NEON load faults. */
+
+#if (defined(HALO_ARM32_GUEST) && defined(__ARM_NEON)) || defined(HALO_AUDIO_VECTOR_TEST)
+#define MIXER_VECTORS
+/* (never a call: a vector goes to a function in the integer registers,
+-mfloat-abi=softfp) */
+#define MIXER_INLINE static __inline__ __attribute__((always_inline))
+typedef float mixer_vector __attribute__((vector_size(16), aligned(4)));
+typedef int mixer_lanes __attribute__((vector_size(16), aligned(4)));
+
+MIXER_INLINE mixer_vector mixer_vector_load(const float *floats)
+{
+	mixer_vector vector;
+
+	__builtin_memcpy(&vector, floats, sizeof(vector));
+	return vector;
+}
+
+MIXER_INLINE void mixer_vector_store(float *floats, mixer_vector vector)
+{
+	__builtin_memcpy(floats, &vector, sizeof(vector));
+}
+
+MIXER_INLINE mixer_vector mixer_vector_of(float value)
+{
+	mixer_vector vector = { value, value, value, value };
+
+	return vector;
+}
+
+/* flush_denormal of each lane: 0 where fabsf(value) < 1.0e-20f, which is
+where value is within it both ways (a NaN is neither, and is kept, as there) */
+MIXER_INLINE mixer_vector mixer_vector_flush_denormal(mixer_vector value)
+{
+	mixer_vector limit = mixer_vector_of(1.0e-20f);
+	mixer_lanes within = (value < limit) & (value > -limit);
+
+	return (mixer_vector)((mixer_lanes)value & ~within);
+}
+
+/* whether two values are the same bits: a value that a frame's step leaves
+so is left so by every later frame's (a -0 that adding 0 turns to 0 is not
+the same, and one more frame settles it) */
+MIXER_INLINE BOOL mixer_float_same(float a, float b)
+{
+	return !memcmp(&a, &b, sizeof(a));
+}
+
+MIXER_INLINE BOOL mixer_double_same(double a, double b)
+{
+	return !memcmp(&a, &b, sizeof(a));
+}
+#endif
 
 /* cos(2 pi f / OUTPUT_RATE) of a filter's frequency f, within what the
 output rate holds */
@@ -1437,6 +1568,131 @@ static void mix_voice(struct sdl_stream *stream, float *output, float *send, uns
 		float sample_left = 0.0f, sample_right = 0.0f;
 		long tap;
 
+#ifdef MIXER_VECTORS
+		/* The frames after the voice's ramp, on a stereo output through the
+		Xbox's resampler: once a frame's steps leave the gains, the low
+		passes' coefficients, the step and the HRTF's share as they are
+		(mixer_float_same), they do so for every frame left, and each choice
+		the loop below makes of them falls the same way each time. So the
+		rest of the mix is that loop with those choices made once, the
+		additions that add nothing left out, and the voice's place held in
+		registers, which a frame's stores to the output could have changed
+		for all the compiler knows: the same operations on the same frames
+		in the same order, and so the same bits. */
+		if (!surround && resampler_mode == RESAMPLER_XBOX && frame >= ramp_frames &&
+			mixer_float_same(left + ramp_left, left) && mixer_float_same(right + ramp_right, right) &&
+			mixer_float_same(room + ramp_room, room) &&
+			mixer_float_same(direct_lowpass + ramp_direct_lowpass, direct_lowpass) &&
+			mixer_float_same(room_lowpass + ramp_room_lowpass, room_lowpass) &&
+			mixer_double_same(step + ramp_step, step) &&
+			(!hrtf_running || mixer_float_same(hrtf_mix_step(hrtf_mix, ramp_hrtf_mix, hrtf_mix_end), hrtf_mix)))
+		{
+			/* (the loop's choices: a voice turned all the way down, with no
+			speakers of a 5.1 output to be heard from here; one that sends
+			to the reverb; one muffled; the pan's share beside the HRTF) */
+			BOOL unheard = !left && !right && !room && !ramp_left && !ramp_right && !ramp_room;
+			BOOL sending = room || ramp_room, muffled = direct_lowpass || ramp_direct_lowpass;
+			BOOL single = stream->channels == 1;
+			float beside = 1.0f - hrtf_mix;
+			double phase = stream->phase;
+			unsigned long center = stream->center, taken_count = stream->history_count;
+
+			for (; frame < frames; frame++)
+			{
+				float voice_left = 0.0f, voice_right = 0.0f;
+
+				while ((long)(taken_count - center) <= width)
+				{
+					unsigned long slot = taken_count % RESAMPLER_HISTORY;
+					float taken[2];
+
+					if (take_frame(stream, taken))
+					{
+						stream->silence = 0;
+					}
+					else
+					{
+						taken[0] = taken[1] = 0.0f;
+						stream->silence++;
+					}
+					stream->history[0][slot] = stream->history[0][slot + RESAMPLER_HISTORY] = taken[0];
+					stream->history[1][slot] = stream->history[1][slot + RESAMPLER_HISTORY] = taken[1];
+					taken_count++;
+				}
+				if (stream->silence > (unsigned long)(2 * width))
+					break;
+				if (!unheard)
+				{
+					double position = phase * RESAMPLER_TABLE_STEPS;
+					unsigned long row = (unsigned long)position;
+					float blend = (float)(position - (double)row);
+					unsigned long first = (center + 1 - DIRECT_ZERO_CROSSINGS) % RESAMPLER_HISTORY;
+					const float *weights = direct_phases[row], *deltas = direct_deltas[row];
+
+					voice_left = direct_dot(stream->history[0] + first, weights, deltas, blend);
+					voice_right = single ? voice_left : direct_dot(stream->history[1] + first, weights, deltas, blend);
+				}
+				if (sending)
+				{
+					float heard;
+
+					/* (send_frame reads the voice's place) */
+					stream->phase = phase;
+					stream->center = center;
+					heard = send_frame(stream);
+					room_state = flush_denormal(heard + room_lowpass * (room_state - heard));
+					send[frame] += room_state * room;
+				}
+				if (muffled)
+				{
+					voice_left = flush_denormal(voice_left + direct_lowpass * (direct_state[0] - voice_left));
+					voice_right = flush_denormal(voice_right + direct_lowpass * (direct_state[1] - voice_right));
+				}
+				direct_state[0] = voice_left;
+				direct_state[1] = voice_right;
+				if (hrtf_running)
+				{
+					hrtf_direct[frame] = voice_left;
+					if (beside > 0.0f)
+					{
+						output[frame * 2] += voice_left * left * beside;
+						output[frame * 2 + 1] += voice_left * right * beside;
+					}
+				}
+				else if (single)
+				{
+					output[frame * 2] += voice_left * left;
+					output[frame * 2 + 1] += voice_left * right;
+				}
+				else if (positioned)
+				{
+					float middle = 0.5f * (voice_left + voice_right);
+					float side = 0.5f * (voice_left - voice_right);
+					float far_gain = left < right ? left : right;
+
+					output[frame * 2] += middle * left + side * far_gain;
+					output[frame * 2 + 1] += middle * right - side * far_gain;
+				}
+				else
+				{
+					output[frame * 2] += voice_left * left;
+					output[frame * 2 + 1] += voice_right * right;
+				}
+				phase += step;
+				while (phase >= 1.0)
+				{
+					phase -= 1.0;
+					center++;
+				}
+			}
+			stream->phase = phase;
+			stream->center = center;
+			stream->history_count = taken_count;
+			/* (frame: all of the mix's, or those before the voice ran dry) */
+			break;
+		}
+#endif
+
 		/* the frames ahead the low pass reaches; after the last packet,
 		silence, until what was taken has played out */
 		while ((long)(stream->history_count - stream->center) <= width)
@@ -1867,10 +2123,19 @@ static void mix(float *output, unsigned long frames)
 	memset(reverb.send, 0, frames * sizeof(float));
 	pthread_mutex_lock(&mixer_lock);
 	enabled = reverb_enabled;
-	for (stream = streams; stream; stream = stream->next)
+	/* each voice once: after a voice the lock goes to a thread that waits
+	for it (mixer_hand_over), which may add or remove voices, so the list
+	is then walked again, past the voices this mix has done */
+	mix_pass++;
+	for (stream = streams; stream; stream = stream ? stream->next : streams)
 	{
+		if (stream->mixed_pass == mix_pass)
+			continue;
+		stream->mixed_pass = mix_pass;
 		mix_voice(stream, output, reverb.send, frames);
 		mix_cut(stream, output, reverb.send, frames);
+		if (mixer_hand_over())
+			stream = NULL;
 	}
 	mix_buffers(output, frames);
 	/* a new environment, once the fade to the last is over */
@@ -1921,6 +2186,18 @@ static void mix(float *output, unsigned long frames)
 }
 
 /* ---------- output */
+
+/* how often and how long threads waited for the mixer since the last call
+(display.stats_log's line, port/linux/game/stats_log.c) */
+void dsound_mixer_wait_statistics(unsigned long *count, unsigned long *microseconds, unsigned long *longest)
+{
+	mixer_lock_take();
+	*count = mixer_wait_count;
+	*microseconds = mixer_wait_microseconds;
+	*longest = mixer_wait_longest;
+	mixer_wait_count = mixer_wait_microseconds = mixer_wait_longest = 0;
+	pthread_mutex_unlock(&mixer_lock);
+}
 
 static SDL_AudioStream *audio_stream;
 static BOOL audio_started = FALSE;
@@ -2024,6 +2301,7 @@ static void audio_start(void)
 	if (config_boolean("audio.enabled") && platform_sdl_initialize())
 	{
 		snprintf(audio_device_name, sizeof(audio_device_name), "%s", audio_device_setting());
+		mixer_handoff = config_boolean("debug.mixer_handoff") != 0;
 		output_channels = choose_output_channels(platform_audio_device(FALSE, audio_device_name));
 		platform_log("sound: %s", output_channels == 6 ? "5.1 surround" : "stereo");
 		spec.format = SDL_AUDIO_F32;
@@ -2143,7 +2421,7 @@ static void stream_complete_head(struct sdl_stream *stream, DWORD status, DWORD 
 	{
 		pthread_mutex_unlock(&mixer_lock);
 		stream->callback(stream->context, packet.pContext, status);
-		pthread_mutex_lock(&mixer_lock);
+		mixer_lock_take();
 	}
 	else if (packet.hCompletionEvent)
 	{
@@ -2155,7 +2433,7 @@ static void streams_complete_finished(void)
 {
 	struct sdl_stream *stream;
 
-	pthread_mutex_lock(&mixer_lock);
+	mixer_lock_take();
 	for (stream = streams; stream; stream = stream->next)
 	{
 		while (stream->packet_count && stream->packets[stream->packet_head].finished)
@@ -2176,7 +2454,7 @@ static ULONG STDMETHODCALLTYPE stream_add_reference(IDirectSoundStream *object)
 	struct sdl_stream *stream = stream_from_interface(object);
 	ULONG count;
 
-	pthread_mutex_lock(&mixer_lock);
+	mixer_lock_take();
 	count = ++stream->reference_count;
 	pthread_mutex_unlock(&mixer_lock);
 	return count;
@@ -2190,14 +2468,14 @@ static ULONG STDMETHODCALLTYPE stream_release(IDirectSoundStream *object)
 	struct sdl_stream **link;
 	ULONG count;
 
-	pthread_mutex_lock(&mixer_lock);
+	mixer_lock_take();
 	count = --stream->reference_count;
 	pthread_mutex_unlock(&mixer_lock);
 	if (count)
 		return count;
 
 	stream_flush(object);
-	pthread_mutex_lock(&mixer_lock);
+	mixer_lock_take();
 	for (link = &streams; *link; link = &(*link)->next)
 	{
 		if (*link == stream)
@@ -2225,7 +2503,7 @@ static HRESULT STDMETHODCALLTYPE stream_get_status(IDirectSoundStream *object, L
 {
 	struct sdl_stream *stream = stream_from_interface(object);
 
-	pthread_mutex_lock(&mixer_lock);
+	mixer_lock_take();
 	*status = stream->packet_count < MAXIMUM_STREAM_PACKETS ? XMO_STATUSF_ACCEPT_INPUT_DATA : 0;
 	pthread_mutex_unlock(&mixer_lock);
 	return S_OK;
@@ -2245,7 +2523,7 @@ static HRESULT STDMETHODCALLTYPE stream_process(IDirectSoundStream *object, LPCX
 	samples = stream->adpcm ?
 		decode_adpcm(input->pvBuffer, input->dwMaxSize, stream->channels, &frames) :
 		decode_pcm(input->pvBuffer, input->dwMaxSize, stream->channels, &frames);
-	pthread_mutex_lock(&mixer_lock);
+	mixer_lock_take();
 	if (stream->packet_count == MAXIMUM_STREAM_PACKETS)
 	{
 		pthread_mutex_unlock(&mixer_lock);
@@ -2283,7 +2561,7 @@ static HRESULT STDMETHODCALLTYPE stream_flush(IDirectSoundStream *object)
 {
 	struct sdl_stream *stream = stream_from_interface(object);
 
-	pthread_mutex_lock(&mixer_lock);
+	mixer_lock_take();
 	if (stream->flushing)
 	{
 		pthread_mutex_unlock(&mixer_lock);
@@ -2325,7 +2603,7 @@ void dsound_sdl_stream_set_stereo_position(IDirectSoundStream *object, BOOL posi
 {
 	struct sdl_stream *stream = stream_from_interface(object);
 
-	pthread_mutex_lock(&mixer_lock);
+	mixer_lock_take();
 	stream->stereo_positioned = positioned && stream->channels == 2;
 	stream->stereo_pan = pan < -1.0f ? -1.0f : (pan > 1.0f ? 1.0f : pan);
 	stream->stereo_distance = distance > 0.0f ? distance : 0.0f;
@@ -2389,7 +2667,7 @@ VOID WINAPI DirectSoundDoWork(void)
 		int resampler = resampler_mode_read();
 
 		volume_read_at = config_changes();
-		pthread_mutex_lock(&mixer_lock);
+		mixer_lock_take();
 		master_volume = volume;
 		reverb_enabled = room;
 		stereo_doppler_enabled = stereo_doppler;
@@ -2444,7 +2722,7 @@ HRESULT WINAPI IDirectSound_SetI3DL2Listener(LPDIRECTSOUND sound, LPCDSI3DL2LIST
 {
 	(void)sound;
 	(void)apply;
-	pthread_mutex_lock(&mixer_lock);
+	mixer_lock_take();
 	environment = *listener_properties;
 	environment_serial++;
 	pthread_mutex_unlock(&mixer_lock);
@@ -2455,7 +2733,7 @@ HRESULT WINAPI IDirectSound_SetDistanceFactor(LPDIRECTSOUND sound, FLOAT factor,
 {
 	(void)sound;
 	(void)apply;
-	pthread_mutex_lock(&mixer_lock);
+	mixer_lock_take();
 	listener.distance_factor = factor > 0.0f ? factor : 1.0f;
 	pthread_mutex_unlock(&mixer_lock);
 	return DS_OK;
@@ -2465,7 +2743,7 @@ HRESULT WINAPI IDirectSound_SetRolloffFactor(LPDIRECTSOUND sound, FLOAT factor, 
 {
 	(void)sound;
 	(void)apply;
-	pthread_mutex_lock(&mixer_lock);
+	mixer_lock_take();
 	listener.rolloff_factor = factor >= 0.0f ? factor : 1.0f;
 	pthread_mutex_unlock(&mixer_lock);
 	return DS_OK;
@@ -2475,7 +2753,7 @@ HRESULT WINAPI IDirectSound_SetPosition(LPDIRECTSOUND sound, FLOAT x, FLOAT y, F
 {
 	(void)sound;
 	(void)apply;
-	pthread_mutex_lock(&mixer_lock);
+	mixer_lock_take();
 	listener.position[0] = x;
 	listener.position[1] = y;
 	listener.position[2] = z;
@@ -2487,7 +2765,7 @@ HRESULT WINAPI IDirectSound_SetVelocity(LPDIRECTSOUND sound, FLOAT x, FLOAT y, F
 {
 	(void)sound;
 	(void)apply;
-	pthread_mutex_lock(&mixer_lock);
+	mixer_lock_take();
 	listener.velocity[0] = x;
 	listener.velocity[1] = y;
 	listener.velocity[2] = z;
@@ -2512,7 +2790,7 @@ HRESULT WINAPI IDirectSound_SetOrientation(LPDIRECTSOUND sound, FLOAT x_front, F
 {
 	(void)sound;
 	(void)apply;
-	pthread_mutex_lock(&mixer_lock);
+	mixer_lock_take();
 	listener.front[0] = x_front;
 	listener.front[1] = y_front;
 	listener.front[2] = z_front;
@@ -2557,7 +2835,7 @@ HRESULT WINAPI IDirectSound_CreateSoundStream(LPDIRECTSOUND sound, LPCDSSTREAMDE
 	stream->minimum_distance = DS3D_DEFAULTMINDISTANCE;
 	stream->maximum_distance = DS3D_DEFAULTMAXDISTANCE;
 	resampler_reset(stream);
-	pthread_mutex_lock(&mixer_lock);
+	mixer_lock_take();
 	stream->next = streams;
 	streams = stream;
 	pthread_mutex_unlock(&mixer_lock);
@@ -2578,7 +2856,7 @@ unsigned long __stdcall DirectSoundGetStreamVoiceStatus(LPDIRECTSOUNDSTREAM stre
 	struct sdl_stream *record = stream_from_interface(stream);
 	unsigned long active;
 
-	pthread_mutex_lock(&mixer_lock);
+	mixer_lock_take();
 	active = record->packet_count != 0;
 	pthread_mutex_unlock(&mixer_lock);
 	return active;
@@ -2586,7 +2864,7 @@ unsigned long __stdcall DirectSoundGetStreamVoiceStatus(LPDIRECTSOUNDSTREAM stre
 
 #define STREAM_SETTER(body) \
 	struct sdl_stream *record = stream_from_interface(stream); \
-	pthread_mutex_lock(&mixer_lock); \
+	mixer_lock_take(); \
 	body; \
 	pthread_mutex_unlock(&mixer_lock); \
 	return DS_OK;
@@ -2639,7 +2917,7 @@ HRESULT WINAPI IDirectSoundStream_SetMixBinVolumes(LPDIRECTSOUNDSTREAM stream, D
 	struct sdl_stream *record = stream_from_interface(stream);
 	unsigned long bit, index = 0;
 
-	pthread_mutex_lock(&mixer_lock);
+	mixer_lock_take();
 	for (bit = 0; bit < 32; bit++)
 	{
 		if (!(mix_bin_mask & (1UL << bit)))
@@ -2764,7 +3042,7 @@ HRESULT WINAPI DirectSoundCreateBuffer(LPCDSBUFFERDESC description, LPDIRECTSOUN
 	buffer->block_bytes = buffer->channels * (buffer->adpcm ? XBOX_ADPCM_BLOCK_BYTES : 2);
 	buffer->block_frames = buffer->adpcm ? XBOX_ADPCM_BLOCK_SAMPLES : 1;
 	buffer->volume = (float)config_real("audio.effects_volume");
-	pthread_mutex_lock(&mixer_lock);
+	mixer_lock_take();
 	buffer->next = buffers;
 	buffers = buffer;
 	pthread_mutex_unlock(&mixer_lock);
@@ -2788,7 +3066,7 @@ ULONG WINAPI IDirectSoundBuffer_Release(LPDIRECTSOUNDBUFFER buffer)
 
 	if (!record)
 		return 0;
-	pthread_mutex_lock(&mixer_lock);
+	mixer_lock_take();
 	count = --record->reference_count;
 	if (!count)
 	{
@@ -2819,7 +3097,7 @@ HRESULT WINAPI IDirectSoundBuffer_SetBufferData(LPDIRECTSOUNDBUFFER buffer, LPVO
 		if (!samples)
 			return E_OUTOFMEMORY;
 	}
-	pthread_mutex_lock(&mixer_lock);
+	mixer_lock_take();
 	free(record->samples);
 	record->samples = samples;
 	record->frames = record->loop_end = frames;
@@ -2839,7 +3117,7 @@ HRESULT WINAPI IDirectSoundBuffer_Play(LPDIRECTSOUNDBUFFER buffer, DWORD reserve
 	(void)reserved2;
 	if (!record)
 		return DSERR_INVALIDCALL;
-	pthread_mutex_lock(&mixer_lock);
+	mixer_lock_take();
 	record->looping = (flags & DSBPLAY_LOOPING) != 0;
 	if (record->looping && record->position >= record->loop_end)
 		record->position = record->loop_start;
@@ -2854,7 +3132,7 @@ HRESULT WINAPI IDirectSoundBuffer_Stop(LPDIRECTSOUNDBUFFER buffer)
 
 	if (!record)
 		return DSERR_INVALIDCALL;
-	pthread_mutex_lock(&mixer_lock);
+	mixer_lock_take();
 	record->playing = FALSE;
 	record->current_volume = 0;
 	pthread_mutex_unlock(&mixer_lock);
@@ -2868,7 +3146,7 @@ HRESULT WINAPI IDirectSoundBuffer_SetCurrentPosition(LPDIRECTSOUNDBUFFER buffer,
 
 	if (!record || play_cursor % record->block_bytes)
 		return DSERR_INVALIDCALL;
-	pthread_mutex_lock(&mixer_lock);
+	mixer_lock_take();
 	if (play_cursor / record->block_bytes > record->frames / record->block_frames)
 	{
 		pthread_mutex_unlock(&mixer_lock);
@@ -2892,7 +3170,7 @@ HRESULT WINAPI IDirectSoundBuffer_SetLoopRegion(LPDIRECTSOUNDBUFFER buffer, DWOR
 
 	if (!record || loop_start % record->block_bytes || loop_length % record->block_bytes || !loop_length)
 		return DSERR_INVALIDCALL;
-	pthread_mutex_lock(&mixer_lock);
+	mixer_lock_take();
 	if (loop_start / record->block_bytes > record->frames / record->block_frames ||
 		loop_length / record->block_bytes > record->frames / record->block_frames)
 	{
@@ -2930,7 +3208,7 @@ HRESULT WINAPI IDirectSoundBuffer_SetPitch(LPDIRECTSOUNDBUFFER buffer, LONG pitc
 	rate = 48000.0 * pow(2.0, (double)pitch / 4096.0);
 	if (rate < DSBFREQUENCY_MIN) rate = DSBFREQUENCY_MIN;
 	if (rate > DSBFREQUENCY_MAX) rate = DSBFREQUENCY_MAX;
-	pthread_mutex_lock(&mixer_lock);
+	mixer_lock_take();
 	record->rate = rate;
 	pthread_mutex_unlock(&mixer_lock);
 	return DS_OK;
@@ -2945,7 +3223,7 @@ HRESULT WINAPI IDirectSoundBuffer_SetVolume(LPDIRECTSOUNDBUFFER buffer, LONG vol
 		return DSERR_INVALIDCALL;
 	if (volume > 0) volume = 0;
 	gain = gain_from_millibels(volume) * (float)config_real("audio.effects_volume");
-	pthread_mutex_lock(&mixer_lock);
+	mixer_lock_take();
 	record->volume = gain;
 	pthread_mutex_unlock(&mixer_lock);
 	return DS_OK;

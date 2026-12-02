@@ -7,6 +7,7 @@ already have host types by then. Only strings need copying back.
 */
 
 #include "host.h"
+#include "host_gl_thread.h"
 
 #include <EGL/egl.h>
 #include <GLES3/gl32.h>
@@ -27,7 +28,95 @@ void *host_gl_resolve(const char *name)
 	return function;
 }
 
+/* With the GL thread (display.gl_thread, host_gl_thread.c) the functions
+below run on it: the ones that return something while the guest's thread
+waits, the others queued in their place among the frame's calls. */
+struct helper_call
+{
+	uint32_t a, b, c;
+	void *pointer;
+	int index;
+	int result;
+};
+
+static void get_string_now(uint32_t name, int index, char *buffer, uint32_t size);
+static int has_extension_now(const char *name);
+static void read_buffer_now(uint32_t buffer, uint32_t offset, uint32_t size, void *data);
+static void buffer_write_now(uint32_t target, uint32_t offset, uint32_t size, const void *data);
+static void fence_frame_now(uint32_t slot);
+static void wait_frame_now(uint32_t slot);
+
+enum
+{
+	_helper_buffer_write = HOST_GL_OPERATION_GENERATED - 3,
+	_helper_fence_frame,
+	_helper_wait_frame
+};
+
+static void call_get_string(void *context)
+{
+	struct helper_call *call = context;
+
+	get_string_now(call->a, call->index, call->pointer, call->b);
+}
+
+static void call_has_extension(void *context)
+{
+	struct helper_call *call = context;
+
+	call->result = has_extension_now(call->pointer);
+}
+
+static void call_read_buffer(void *context)
+{
+	struct helper_call *call = context;
+
+	read_buffer_now(call->a, call->b, call->c, call->pointer);
+}
+
+static void call_buffer_write(void *context)
+{
+	struct helper_call *call = context;
+
+	buffer_write_now(call->a, call->b, call->c, call->pointer);
+}
+
+static void run_buffer_write(const union host_gl_slot *a)
+{
+	buffer_write_now((uint32_t)a[0].i, (uint32_t)a[1].i, (uint32_t)a[2].i, a + 3);
+}
+
+static void run_fence_frame(const union host_gl_slot *a)
+{
+	fence_frame_now((uint32_t)a[0].i);
+}
+
+static void run_wait_frame(const union host_gl_slot *a)
+{
+	wait_frame_now((uint32_t)a[0].i);
+}
+
+/* (host_gl_thread.c's start) */
+void host_gl_helpers_register(void)
+{
+	host_gl_thread_register(_helper_buffer_write, run_buffer_write);
+	host_gl_thread_register(_helper_fence_frame, run_fence_frame);
+	host_gl_thread_register(_helper_wait_frame, run_wait_frame);
+}
+
 void host_gl_get_string(uint32_t name, int index, char *buffer, uint32_t size)
+{
+	if (host_gl_threaded())
+	{
+		struct helper_call call = { name, size, 0, buffer, index, 0 };
+
+		host_gl_thread_call(call_get_string, &call);
+		return;
+	}
+	get_string_now(name, index, buffer, size);
+}
+
+static void get_string_now(uint32_t name, int index, char *buffer, uint32_t size)
 {
 	const GLubyte *text = index >= 0 ? glGetStringi(name, (GLuint)index) : glGetString(name);
 
@@ -42,6 +131,18 @@ void host_gl_get_string(uint32_t name, int index, char *buffer, uint32_t size)
 }
 
 int host_gl_has_extension(const char *name)
+{
+	if (host_gl_threaded())
+	{
+		struct helper_call call = { 0, 0, 0, (void *)name, 0, 0 };
+
+		host_gl_thread_call(call_has_extension, &call);
+		return call.result;
+	}
+	return has_extension_now(name);
+}
+
+static int has_extension_now(const char *name)
 {
 	GLint count = 0, index;
 
@@ -61,6 +162,18 @@ tests' counters, d3d8_gl.c); ES has no glGetBufferSubData, and the mapping
 it offers instead is a host pointer. Binds GL_COPY_READ_BUFFER, which the
 renderer uses only for its copies, and leaves it unbound. */
 void host_gl_read_buffer(uint32_t buffer, uint32_t offset, uint32_t size, void *data)
+{
+	if (host_gl_threaded())
+	{
+		struct helper_call call = { buffer, offset, size, data, 0, 0 };
+
+		host_gl_thread_call(call_read_buffer, &call);
+		return;
+	}
+	read_buffer_now(buffer, offset, size, data);
+}
+
+static void read_buffer_now(uint32_t buffer, uint32_t offset, uint32_t size, void *data)
 {
 	const void *mapping;
 
@@ -101,6 +214,19 @@ static void finish_frame_without_fence(void)
 
 void host_gl_fence_frame(uint32_t slot)
 {
+	if (host_gl_threaded())
+	{
+		union host_gl_slot *slots = host_gl_queue_reserve(_helper_fence_frame, 1);
+
+		slots[0].i = (intptr_t)slot;
+		host_gl_queue_commit();
+		return;
+	}
+	fence_frame_now(slot);
+}
+
+static void fence_frame_now(uint32_t slot)
+{
 	if (slot >= FRAME_FENCE_SLOTS)
 		return;
 	if (frame_fences[slot])
@@ -111,6 +237,20 @@ void host_gl_fence_frame(uint32_t slot)
 }
 
 void host_gl_wait_frame(uint32_t slot)
+{
+	if (host_gl_threaded())
+	{
+		/* (the thread waits, before the writes queued after this) */
+		union host_gl_slot *slots = host_gl_queue_reserve(_helper_wait_frame, 1);
+
+		slots[0].i = (intptr_t)slot;
+		host_gl_queue_commit();
+		return;
+	}
+	wait_frame_now(slot);
+}
+
+static void wait_frame_now(uint32_t slot)
 {
 	GLenum status;
 
@@ -142,6 +282,30 @@ same game runs at the display's refresh rate. The promise unsynchronized
 makes still holds: the renderer only writes ranges that no queued draw reads,
 because host_gl_wait_frame releases the ring slot first. */
 void host_gl_buffer_write(uint32_t target, uint32_t offset, uint32_t size, const void *data)
+{
+	if (host_gl_threaded())
+	{
+		union host_gl_slot *slots;
+
+		if (size > HOST_GL_QUEUE_BYTES)
+		{
+			struct helper_call call = { target, offset, size, (void *)data, 0, 0 };
+
+			host_gl_thread_call(call_buffer_write, &call);
+			return;
+		}
+		/* (a copy: the guest goes on to change its vertices) */
+		slots = host_gl_queue_reserve_bytes(_helper_buffer_write, 3, data, size);
+		slots[0].i = (intptr_t)target;
+		slots[1].i = (intptr_t)offset;
+		slots[2].i = (intptr_t)size;
+		host_gl_queue_commit();
+		return;
+	}
+	buffer_write_now(target, offset, size, data);
+}
+
+static void buffer_write_now(uint32_t target, uint32_t offset, uint32_t size, const void *data)
 {
 	void *mapping = glMapBufferRange(target, offset, size,
 		GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);

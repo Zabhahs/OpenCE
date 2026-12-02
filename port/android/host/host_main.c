@@ -20,7 +20,9 @@ that runs here.
 */
 
 #include "host.h"
+#include "host_gl_thread.h"
 #include "host_mcc_memory.h"
+#include "host_perf.h"
 #include "tomlc17.h"
 
 #include <SDL3/SDL.h>
@@ -250,6 +252,58 @@ static int config_boolean_or(const char *path, const char *name, int otherwise)
 	return value;
 }
 
+/* a string setting of config.toml (a dotted name) into text, or otherwise
+when the file, the setting or a string is missing */
+static void config_string_or(const char *path, const char *name, const char *otherwise, char *text, size_t size)
+{
+	toml_result_t result = toml_parse_file_ex(path);
+
+	snprintf(text, size, "%s", otherwise);
+	if (!result.ok)
+		return;
+	{
+		toml_datum_t datum = toml_seek(result.toptab, name);
+
+		if (datum.type == TOML_STRING && datum.u.s)
+			snprintf(text, size, "%s", datum.u.s);
+	}
+	toml_free(result);
+}
+
+/* whether name is a plain folder name of the data folder that the game does
+not keep its data or the player's saves in: debug.save_folder's and
+debug.remove_folder's */
+static int test_folder_name(const char *name)
+{
+	static const char *const kept[] = { "save", "maps", "custom_maps", "mcc_maps", "mods" };
+	size_t index;
+
+	if (!name[0] || strlen(name) > 48)
+		return 0;
+	for (index = 0; name[index]; index++)
+	{
+		char c = name[index];
+
+		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'))
+			return 0;
+	}
+	for (index = 0; index < sizeof(kept) / sizeof(kept[0]); index++)
+	{
+		if (!strcmp(name, kept[index]))
+			return 0;
+	}
+	return 1;
+}
+
+static int remove_entry(const char *path, const struct stat *information, int type, struct FTW *walk)
+{
+	(void)information;
+	(void)type;
+	(void)walk;
+	remove(path);
+	return 0;
+}
+
 /* Whether the app runs through an ARM translator. The x86 emulator runs the
 app's ARM code through one, which ro.dalvik.vm.native.bridge names; it
 cannot deliver the page faults of the write tracking to the app
@@ -334,7 +388,46 @@ static void *game_main(void *unused)
 	if (!external)
 		host_fatal("Android storage is unavailable: %s", SDL_GetError());
 	snprintf(data_root, sizeof(data_root), "%s", external);
-	snprintf(save_root, sizeof(save_root), "%s/save", external);
+	snprintf(path, sizeof(path), "%s/config.toml", data_root);
+	{
+		/* debug.save_folder: a test run's saves beside the player's, which it
+		must leave alone (a benchmark that starts levels); debug.remove_folder:
+		such a folder removed, as adb cannot (the files are the app's) */
+		char folder[64];
+
+		config_string_or(path, "debug.remove_folder", "", folder, sizeof(folder));
+		if (test_folder_name(folder))
+		{
+			char removed[600];
+
+			snprintf(removed, sizeof(removed), "%s/%s", data_root, folder);
+			nftw(removed, remove_entry, 16, FTW_DEPTH | FTW_PHYS);
+			host_logf(HOST_LOG_INFO, "debug.remove_folder: removed %s", removed);
+		}
+		config_string_or(path, "debug.save_folder", "save", folder, sizeof(folder));
+		if (strcmp(folder, "save") && !test_folder_name(folder))
+		{
+			host_logf(HOST_LOG_WARN, "debug.save_folder \"%s\" is not a folder name of letters, digits and _: using save", folder);
+			snprintf(folder, sizeof(folder), "save");
+		}
+		snprintf(save_root, sizeof(save_root), "%s/%s", external, folder);
+	}
+	/* where the processor's time goes and where the threads run (host_perf.c),
+	and the GPU driver's own thread (host_gl_thread.c): both on in the 32-bit
+	build, whose devices have slow cores of which the game used one */
+	{
+#ifdef __arm__
+		int by_default = 1;
+#else
+		int by_default = 0;
+#endif
+
+		host_perf_configure(config_boolean_or(path, "display.stats_log", 0),
+			config_boolean_or(path, "debug.thread_placement", by_default));
+		host_gl_thread_enable(config_boolean_or(path, "display.gl_thread", by_default));
+		host_logf(HOST_LOG_INFO, "GL thread: %s", host_gl_threaded() ? "on" : "off");
+		host_perf_thread(HOST_PERF_ROLE_GAME);
+	}
 	/* readable by adb (the shell user), for managing saves */
 	mkdir(save_root, 0775);
 	share_save_tree(save_root);
@@ -470,7 +563,17 @@ int main(int argc, char *argv[])
 {
 	(void)argc;
 	(void)argv;
-	host_logf(HOST_LOG_INFO, "Halo for Android starting");
+	/* (which build it is: a log that ends without a word from the game was
+	the system ending it for memory, and says here what it was running) */
+	host_logf(HOST_LOG_INFO, "Halo for Android starting (%s, built " __DATE__ " " __TIME__ ")",
+#if defined(__arm__)
+		"armeabi-v7a"
+#elif defined(__aarch64__)
+		"arm64-v8a"
+#else
+		"another ABI"
+#endif
+		);
 	host_install_signal_handlers();
 	if (host_native_thread_create(game_main, NULL, MAIN_STACK_SIZE) != 0)
 		host_fatal("cannot start the game thread");

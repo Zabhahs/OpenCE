@@ -10,6 +10,7 @@ host functions of the same names.
 */
 
 #include "host.h"
+#include "host_gl_thread.h"
 
 #include <elf.h>
 #include <string.h>
@@ -104,7 +105,19 @@ int host_load_image(const void *file, size_t size)
 		void *function = host_resolve_import(name);
 
 		if (!function && !strncmp(name, "hostgl_", 7))
+		{
 			function = host_gl_resolve(name + 7);
+			/* (with the GL thread, the entry point that queues the call) */
+			if (function && host_gl_threaded())
+			{
+				void *entry = host_gl_thread_entry(name + 7, function);
+
+				if (entry)
+					function = entry;
+				else
+					host_logf(HOST_LOG_ERROR, "GL thread: %s is not queued and will run on the game's thread", name + 7);
+			}
+		}
 		if (!function)
 		{
 			host_logf(HOST_LOG_WARN, "guest import %s is not available", name);

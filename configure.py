@@ -104,6 +104,13 @@ parser.add_argument(
     "is for one device (default: any ARMv7-A processor with NEON)",
 )
 parser.add_argument(
+    "--android-guest-flags",
+    type=str,
+    metavar="FLAGS",
+    help="more compiler flags for the Android guest's game and platform code, in one argument (an experiment, or "
+    "a diagnostic build such as -fsanitize=shift -fsanitize-trap=... )",
+)
+parser.add_argument(
     "--web-emcc",
     type=str,
     help="Emscripten's emcc for `ninja web` (default: emcc on the PATH, then EMSDK's or ~/emsdk's)",
@@ -161,6 +168,7 @@ sln = SimpleNamespace(
     android_guest_cc=args.android_guest_cc,
     android_abi=args.android_abi,
     android_guest_cpu=args.android_guest_cpu,
+    android_guest_flags=args.android_guest_flags,
     web_emcc=args.web_emcc,
 )
 if not is_windows():

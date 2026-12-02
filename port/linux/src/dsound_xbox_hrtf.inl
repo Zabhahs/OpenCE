@@ -501,6 +501,232 @@ static float hrtf_mix_step(float mix, float ramp_mix, float end)
 	return (ramp_mix > 0.0f && mix > end) || (ramp_mix < 0.0f && mix < end) ? end : mix;
 }
 
+#ifdef MIXER_VECTORS
+
+/* (what follows is written out for eight low passes, four to a vector) */
+typedef char hrtf_lowpasses_in_two_vectors[HRTF_BANDS - 1 == 8 ? 1 : -1];
+
+/* hrtf_process's low passes with a band to a lane: each of their
+coefficients (hrtf.lowpass) and of their two states (hrtf_bands) in two
+vectors. The bands' low passes all take the voice itself, none another's
+output, so the eight are worked out side by side as they are one by one */
+struct hrtf_lowpasses
+{
+	mixer_vector b0[2], b1[2], a1[2], a2[2];
+	mixer_vector state[2][2];
+};
+
+MIXER_INLINE void hrtf_lowpasses_load(struct hrtf_lowpasses *lowpasses, float (*state)[2])
+{
+	float fields[6][HRTF_BANDS - 1];
+	int band, half;
+
+	for (band = 0; band < HRTF_BANDS - 1; band++)
+	{
+		fields[0][band] = hrtf.lowpass[band][0];
+		fields[1][band] = hrtf.lowpass[band][1];
+		fields[2][band] = hrtf.lowpass[band][2];
+		fields[3][band] = hrtf.lowpass[band][3];
+		fields[4][band] = state[band][0];
+		fields[5][band] = state[band][1];
+	}
+	for (half = 0; half < 2; half++)
+	{
+		lowpasses->b0[half] = mixer_vector_load(fields[0] + 4 * half);
+		lowpasses->b1[half] = mixer_vector_load(fields[1] + 4 * half);
+		lowpasses->a1[half] = mixer_vector_load(fields[2] + 4 * half);
+		lowpasses->a2[half] = mixer_vector_load(fields[3] + 4 * half);
+		lowpasses->state[half][0] = mixer_vector_load(fields[4] + 4 * half);
+		lowpasses->state[half][1] = mixer_vector_load(fields[5] + 4 * half);
+	}
+}
+
+MIXER_INLINE void hrtf_lowpasses_store(const struct hrtf_lowpasses *lowpasses, float (*state)[2])
+{
+	float fields[2][HRTF_BANDS - 1];
+	int band;
+
+	mixer_vector_store(fields[0], lowpasses->state[0][0]);
+	mixer_vector_store(fields[0] + 4, lowpasses->state[1][0]);
+	mixer_vector_store(fields[1], lowpasses->state[0][1]);
+	mixer_vector_store(fields[1] + 4, lowpasses->state[1][1]);
+	for (band = 0; band < HRTF_BANDS - 1; band++)
+	{
+		state[band][0] = fields[0][band];
+		state[band][1] = fields[1][band];
+	}
+}
+
+/* a frame of the voice, x, through the low passes, their outputs into low
+(two vectors): a lane is a band of hrtf_process's loop, with its operations
+in its order (its c[0] * x is worked out twice there and once here, the same
+product) */
+MIXER_INLINE void hrtf_lowpasses_frame(struct hrtf_lowpasses *lowpasses, float x, mixer_vector *low)
+{
+	mixer_vector in = mixer_vector_of(x);
+	int half;
+
+	for (half = 0; half < 2; half++)
+	{
+		mixer_vector passed = lowpasses->b0[half] * in;
+		mixer_vector y = passed + lowpasses->state[half][0];
+
+		lowpasses->state[half][0] = mixer_vector_flush_denormal(lowpasses->b1[half] * in - lowpasses->a1[half] * y +
+			lowpasses->state[half][1]);
+		lowpasses->state[half][1] = mixer_vector_flush_denormal(passed - lowpasses->a2[half] * y);
+		low[half] = y;
+	}
+}
+
+/* whether every frame from here on is heard as this one is: a frame's step
+of the crossfade (hrtf_mix_step) and of the parameters (hrtf_step) leaves
+them the same bits, so each later frame's does too; and each ear's delay is
+one that hrtf_read reads within its line's frames, of which the vectors take
+four frames' at a time */
+static BOOL hrtf_holds(const struct hrtf_parameters *now, const struct hrtf_parameters *ramp, float mix,
+	float ramp_mix, float mix_end)
+{
+	struct hrtf_parameters next = *now;
+	int ear;
+
+	if (!mixer_float_same(hrtf_mix_step(mix, ramp_mix, mix_end), mix))
+		return FALSE;
+	hrtf_step(&next, ramp);
+	if (memcmp(&next, now, sizeof(next)))
+		return FALSE;
+	for (ear = 0; ear < 2; ear++)
+	{
+		float delay = 1.0f + now->delay[ear];
+
+		if (!(delay >= 1.0f && delay < (float)(HRTF_FRAMES - 1)))
+			return FALSE;
+	}
+	return TRUE;
+}
+
+/* hrtf_process's frames on a stereo output. Each frame's low passes are a
+band to a lane (hrtf_lowpasses_frame). While the parameters ramp or the
+crossfade moves, the rest of a frame is hrtf_process's own. Once they hold
+(hrtf_holds), which is most of a mix (a ramp is PARAMETER_RAMP_FRAMES), four
+frames go to a vector, a frame to a lane: each ear's sum over its bands,
+band by band as there; its frame read its delay ago, hrtf_read's
+interpolation written out (the four frames written before any of them is
+read: a delay is a frame at least, so none reads a later one's); and its
+gain. The output's left and right are the two ears' lanes in turn. */
+static void hrtf_process_vectors(const float *direct, float *output, unsigned long frames, unsigned long ramp_frames,
+	const struct hrtf_parameters *target, struct hrtf_parameters *now, struct hrtf_parameters *ramp, float (*state)[2],
+	float (*line)[HRTF_FRAMES + MIX_CHUNK_FRAMES], float mix, float ramp_mix, float mix_end)
+{
+	const mixer_vector two = mixer_vector_of(2.0f), three = mixer_vector_of(3.0f);
+	const mixer_vector four = mixer_vector_of(4.0f), five = mixer_vector_of(5.0f);
+	struct hrtf_lowpasses lowpasses;
+	unsigned long frame = 0;
+	int ear, band;
+
+	hrtf_lowpasses_load(&lowpasses, state);
+	while (frame < frames)
+	{
+		if (frame >= ramp_frames && frames - frame >= 4 && hrtf_holds(now, ramp, mix, ramp_mix, mix_end))
+		{
+			mixer_vector weight[2][HRTF_BANDS], t[2], half_t[2];
+			mixer_vector gain = mixer_vector_of(now->gain), mixes = mixer_vector_of(mix);
+			unsigned long whole[2], end = frame + ((frames - frame) & ~3UL);
+
+			for (ear = 0; ear < 2; ear++)
+			{
+				/* (hrtf_read's whole frames and the fraction of one) */
+				float delay = 1.0f + now->delay[ear], fraction;
+
+				whole[ear] = (unsigned long)delay;
+				fraction = delay - (float)whole[ear];
+				t[ear] = mixer_vector_of(fraction);
+				half_t[ear] = mixer_vector_of(0.5f * fraction);
+				for (band = 0; band < HRTF_BANDS; band++)
+					weight[ear][band] = mixer_vector_of(now->weights[ear][band]);
+			}
+			for (; frame < end; frame += 4)
+			{
+				mixer_vector rows[4][2], low[HRTF_BANDS - 1], heard[2];
+				mixer_vector in = mixer_vector_load(direct + frame);
+				float *out = output + frame * 2;
+				int index;
+
+				for (index = 0; index < 4; index++)
+					hrtf_lowpasses_frame(&lowpasses, direct[frame + index], rows[index]);
+				/* (the four frames' bands turned round: a band to a vector, a
+				frame to a lane) */
+				for (index = 0; index < 2; index++)
+				{
+					mixer_vector a = __builtin_shufflevector(rows[0][index], rows[1][index], 0, 4, 1, 5);
+					mixer_vector b = __builtin_shufflevector(rows[2][index], rows[3][index], 0, 4, 1, 5);
+					mixer_vector c = __builtin_shufflevector(rows[0][index], rows[1][index], 2, 6, 3, 7);
+					mixer_vector d = __builtin_shufflevector(rows[2][index], rows[3][index], 2, 6, 3, 7);
+
+					low[4 * index] = __builtin_shufflevector(a, b, 0, 1, 4, 5);
+					low[4 * index + 1] = __builtin_shufflevector(a, b, 2, 3, 6, 7);
+					low[4 * index + 2] = __builtin_shufflevector(c, d, 0, 1, 4, 5);
+					low[4 * index + 3] = __builtin_shufflevector(c, d, 2, 3, 6, 7);
+				}
+				for (ear = 0; ear < 2; ear++)
+				{
+					const float *at = line[ear] + HRTF_FRAMES + frame - whole[ear];
+					mixer_vector sum = weight[ear][HRTF_BANDS - 1] * in, newer, x0, x1, older;
+
+					for (band = 0; band < HRTF_BANDS - 1; band++)
+						sum += weight[ear][band] * low[band];
+					mixer_vector_store(line[ear] + HRTF_FRAMES + frame, sum);
+					newer = mixer_vector_load(at + 1);
+					x0 = mixer_vector_load(at);
+					x1 = mixer_vector_load(at - 1);
+					older = mixer_vector_load(at - 2);
+					heard[ear] = (x0 + half_t[ear] * (x1 - newer + t[ear] * (two * newer - five * x0 + four * x1 - older +
+						t[ear] * (three * (x0 - x1) + older - newer)))) * gain * mixes;
+				}
+				mixer_vector_store(out, mixer_vector_load(out) + __builtin_shufflevector(heard[0], heard[1], 0, 4, 1, 5));
+				mixer_vector_store(out + 4,
+					mixer_vector_load(out + 4) + __builtin_shufflevector(heard[0], heard[1], 2, 6, 3, 7));
+			}
+		}
+		else
+		{
+			float x = direct[frame], bands[HRTF_BANDS - 1];
+			mixer_vector low[2];
+
+			hrtf_lowpasses_frame(&lowpasses, x, low);
+			mixer_vector_store(bands, low[0]);
+			mixer_vector_store(bands + 4, low[1]);
+			for (ear = 0; ear < 2; ear++)
+			{
+				const float *weights = now->weights[ear];
+				float sum = weights[HRTF_BANDS - 1] * x;
+
+				for (band = 0; band < HRTF_BANDS - 1; band++)
+					sum += weights[band] * bands[band];
+				line[ear][HRTF_FRAMES + frame] = sum;
+				output[frame * 2 + ear] += hrtf_read(line[ear] + HRTF_FRAMES + frame, 1.0f + now->delay[ear]) *
+					now->gain * mix;
+			}
+			/* (at the ramp's end, exactly the new ones, held) */
+			if (frame + 1 == ramp_frames)
+			{
+				memcpy(now->delay, target->delay, sizeof(now->delay));
+				memcpy(now->weights, target->weights, sizeof(now->weights));
+				now->gain = target->gain;
+				now->pair[0] = target->pair[0];
+				now->pair[1] = target->pair[1];
+				memset(ramp, 0, sizeof(*ramp));
+			}
+			else
+				hrtf_step(now, ramp);
+			mix = hrtf_mix_step(mix, ramp_mix, mix_end);
+			frame++;
+		}
+	}
+	hrtf_lowpasses_store(&lowpasses, state);
+}
+
+#endif
+
 /* frames of a mono voice's direct path (direct) through the HRTF to each
 ear, added to output (frames of output_channels: on 5.1 to the front pair
 and the back pair, at their gains) at mix of the voice (the crossfade with
@@ -530,6 +756,16 @@ static void hrtf_process(struct sdl_stream *stream, const float *direct, float *
 	ramp.pair[0] = (target->pair[0] - now.pair[0]) * share;
 	ramp.pair[1] = (target->pair[1] - now.pair[1]) * share;
 	memcpy(state, stream->hrtf_bands, sizeof(state));
+#ifdef MIXER_VECTORS
+	/* (a stereo output's frames in vectors; 5.1's, which the guest does not
+	play, as everywhere else) */
+	if (output_channels != 6)
+	{
+		hrtf_process_vectors(direct, output, frames, ramp_frames, target, &now, &ramp, state, line, mix, ramp_mix,
+			mix_end);
+	}
+	else
+#endif
 	for (frame = 0; frame < frames; frame++)
 	{
 		/* the low passes (transposed direct form II), then each ear its

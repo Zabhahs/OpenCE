@@ -454,6 +454,18 @@ def generate_android_build(n: Writer, sln: Any) -> None:
     n.build(outputs=[guest_posix_c, posix_imports], rule="android_posix_stubs",
             implicit=[Path("tools/android_posix_stubs.py"), LINUX_DIR / "src" / "posix.h"])
 
+    # the host's queued OpenGL ES entry points (display.gl_thread,
+    # port/android/host/host_gl_thread.c)
+    host_gl_thread_c = BUILD / "host" / "host_gl_thread_calls.c"
+    n.rule(
+        name="android_gl_thread",
+        command=(f"{python} tools/android_gl_thread.py {LINUX_DIR}/src/gl.h {sysroot_include}/GLES3/gl32.h "
+                 f"{sysroot_include}/GLES2/gl2ext.h {host_gl_thread_c}"),
+        description="ANDROID GL THREAD",
+    )
+    n.build(outputs=host_gl_thread_c, rule="android_gl_thread",
+            implicit=[Path("tools/android_gl_thread.py"), Path("tools/android_gl_stubs.py"), LINUX_DIR / "src" / "gl.h"])
+
     imports_s = gen_dir / "imports.s"
     host_table_c = BUILD / "host" / "host_import_table.c"
     host_imports_list = PORT_DIR / "host_imports.list"
@@ -499,7 +511,9 @@ def generate_android_build(n: Writer, sln: Any) -> None:
     ]
     musl_arch_includes = [f"-I{directory}" for directory in musl_arches]
     guest_abi = " ".join(guest_abi_flags + configuration_defines(sln))
-    guest_code = " ".join(GUEST_CODE_FLAGS)
+    # (configure.py --android-guest-flags: more flags for the game and the
+    # platform layer, for an experiment or a diagnostic build)
+    guest_code = " ".join(GUEST_CODE_FLAGS + (getattr(sln, "android_guest_flags", None) or "").split())
     tool_implicit = [*([] if arm32 else [Path("tools/android_asm_convert.py")]), *generated_headers]
     # profile-guided optimisation with the Linux build's profile (committed,
     # or trained by the Linux build with --pgo=train): the game and platform
@@ -746,6 +760,9 @@ def generate_android_build(n: Writer, sln: Any) -> None:
     table_obj = host_obj_dir / "host_import_table.c.o"
     n.build(outputs=table_obj, rule="android_host_cc", inputs=host_table_c, variables={"cflags": host_cflags})
     host_objects.append(table_obj)
+    gl_thread_obj = host_obj_dir / "host_gl_thread_calls.c.o"
+    n.build(outputs=gl_thread_obj, rule="android_host_cc", inputs=host_gl_thread_c, variables={"cflags": host_cflags})
+    host_objects.append(gl_thread_obj)
     n.rule(
         name="android_host_link",
         command=(f"$android_host_cc -shared -o $out $in -L{sdl_build} "

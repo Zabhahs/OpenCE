@@ -29,6 +29,9 @@ unsigned long config_changes(void);
 void platform_log(const char *format, ...);
 /* the engine's clock (source/cseries/cseries_windows.c) */
 unsigned long system_milliseconds(void);
+/* how often and how long threads waited for the sound mixer since the last
+call (port/linux/src/dsound_sdl.c) */
+void dsound_mixer_wait_statistics(unsigned long *count, unsigned long *microseconds, unsigned long *longest);
 
 /* the window a line covers: a second of frames */
 #define STATS_LOG_MILLISECONDS 1000
@@ -122,9 +125,15 @@ void stats_log_tick(void)
 	if (elapsed < STATS_LOG_MILLISECONDS)
 		return;
 	bounds = render.camera.window_bounds;
-	platform_log("STATS fps=%.1f mode=%s map=%s gpu=\"%s\" res=%dx%d",
-		stats_log_fps(elapsed, frames), stats_log_mode(), stats_log_map(),
-		stats_log_renderer, (int)(bounds.x1 - bounds.x0), (int)(bounds.y1 - bounds.y0));
+	{
+		unsigned long waits, wait_microseconds, wait_longest;
+
+		dsound_mixer_wait_statistics(&waits, &wait_microseconds, &wait_longest);
+		platform_log("STATS fps=%.1f mode=%s map=%s gpu=\"%s\" res=%dx%d sound_wait_ms=%.2f sound_wait_max_ms=%.1f",
+			stats_log_fps(elapsed, frames), stats_log_mode(), stats_log_map(),
+			stats_log_renderer, (int)(bounds.x1 - bounds.x0), (int)(bounds.y1 - bounds.y0),
+			frames ? (float)wait_microseconds / 1000.0f / (float)frames : 0.0f, (float)wait_longest / 1000.0f);
+	}
 	window_start = now;
 	frames = 0;
 }

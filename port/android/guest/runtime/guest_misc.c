@@ -101,6 +101,45 @@ void backtrace_symbols_fd(void *const *frames, int size, int fd)
 	(void)fd;
 }
 
+/* A diagnostic build's report of shifts by a count the type does not have
+(configure.py --android-guest-flags="-fsanitize=shift -fsanitize-minimal-runtime
+-fsanitize-recover=shift"): x86, AArch64 and WebAssembly take such a count
+modulo the width, and 32-bit ARM gives 0, so code that only ever ran on those
+can depend on it. Each place is logged once, by its return address
+(llvm-symbolizer --obj=halo_guest.elf <address>). */
+void __ubsan_handle_shift_out_of_bounds_minimal(void)
+{
+	static void *reported[256];
+	static volatile int count;
+	void *from = __builtin_return_address(0);
+	int index, known = count < 256 ? count : 256;
+	char line[96];
+	static const char digits[] = "0123456789abcdef";
+	unsigned long address = (unsigned long)from;
+	const char *prefix = "guest: a shift by an out-of-range count at 0x";
+	int length = 0;
+
+	for (index = 0; index < known; index++)
+	{
+		if (reported[index] == from)
+			return;
+	}
+	if (known < 256)
+	{
+		reported[known] = from;
+		count = known + 1;
+	}
+	while (prefix[length])
+	{
+		line[length] = prefix[length];
+		length++;
+	}
+	for (index = 28; index >= 0; index -= 4)
+		line[length++] = digits[(address >> index) & 15];
+	line[length] = 0;
+	host_log(5, line);
+}
+
 #ifdef __arm__
 /* MSVC's compiler barrier (source/scenario/scenario.c), an intrinsic clang
 has on x86 and AArch64 and not for 32-bit ARM (as port/web/src/web_stubs.c) */

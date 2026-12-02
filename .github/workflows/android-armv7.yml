@@ -27,6 +27,10 @@ on:
           - debug
           - release
         default: debug
+      guest_flags:
+        description: "More compiler flags for the guest's game and platform code (an experiment)"
+        type: string
+        default: ""
 
 concurrency:
   group: android-armv7-${{ github.ref }}-${{ inputs.abi || 'armeabi-v7a' }}-${{ inputs.config || 'debug' }}
@@ -42,6 +46,7 @@ env:
   CCACHE_MAXSIZE: 1G
   HALO_ABI: ${{ inputs.abi || 'armeabi-v7a' }}
   HALO_CONFIG: ${{ inputs.config || 'debug' }}
+  HALO_GUEST_FLAGS: ${{ inputs.guest_flags || '' }}
 
 jobs:
   android:
@@ -101,7 +106,10 @@ jobs:
           echo "NDK: $ANDROID_NDK_HOME"
           cpu=""
           if [ "$HALO_ABI" = armeabi-v7a ]; then cpu="--android-guest-cpu=cortex-a55"; fi
-          python3 tools/ci_build.py android "$HALO_CONFIG" --android-abi="$HALO_ABI" $cpu --keep-going 2>&1 | tee build.log
+          flags=()
+          if [ -n "$HALO_GUEST_FLAGS" ]; then flags=(--android-guest-flags="$HALO_GUEST_FLAGS"); fi
+          python3 tools/ci_build.py android "$HALO_CONFIG" --android-abi="$HALO_ABI" $cpu "${flags[@]}" --keep-going 2>&1 | tee build.log
+
 
       - name: Compile cache
         if: always()
@@ -137,3 +145,9 @@ jobs:
           name: halo-guest-elf-${{ env.HALO_ABI }}-${{ env.HALO_CONFIG }}
           path: build/android/halo_guest.elf
           retention-days: 7
+
+      # the mixer's vector paths against its scalar ones, bit for bit
+      # (tools/test_audio_vector.py; the guest's own are 32-bit ARM code,
+      # which this runner cannot run)
+      - name: Test the mixer's vector paths
+        run: python3 tools/test_audio_vector.py

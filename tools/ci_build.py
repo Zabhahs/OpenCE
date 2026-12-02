@@ -91,6 +91,8 @@ def main() -> int:
                         help="the Android build's ABI (configure.py --android-abi)")
     parser.add_argument("--android-guest-cpu", metavar="CPU",
                         help="the processor of the armeabi-v7a guest (configure.py --android-guest-cpu)")
+    parser.add_argument("--android-guest-flags", metavar="FLAGS",
+                        help="more flags for the Android guest's code (configure.py --android-guest-flags)")
     parser.add_argument("--keep-going", action="store_true",
                         help="ninja goes on past a unit that fails (ninja -k 0), so that a log has every error")
     args = parser.parse_args()
@@ -109,6 +111,8 @@ def main() -> int:
         configure.append(f"--android-abi={args.android_abi}")
     if args.android_guest_cpu:
         configure.append(f"--android-guest-cpu={args.android_guest_cpu}")
+    if args.android_guest_flags:
+        configure.append(f"--android-guest-flags={args.android_guest_flags}")
     # a build of main knows its number, which names its release (build-<n>),
     # for the self-updater (port/linux/src/updater.c, and the Android app);
     # other builds have none, and never look for updates

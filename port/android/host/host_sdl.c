@@ -12,6 +12,8 @@ so the audio callback is handed to a thread that has one.
 */
 
 #include "host.h"
+#include "host_gl_thread.h"
+#include "host_perf.h"
 
 #include <SDL3/SDL.h>
 #include <pthread.h>
@@ -174,28 +176,94 @@ int host_sdl_gl_set_attribute(int attribute, int value)
 	return SDL_GL_SetAttribute((SDL_GLAttr)attribute, value);
 }
 
+/* With the GL thread (display.gl_thread, host_gl_thread.c) the context is
+made, and belongs, on that thread: these run there, and the guest's thread
+waits for them, but for the present, which is queued behind the frame's
+calls. */
+struct context_call
+{
+	SDL_Window *window;
+	SDL_GLContext context;
+	int interval;
+	int result;
+};
+
+static void call_create_context(void *argument)
+{
+	struct context_call *call = argument;
+
+	call->context = SDL_GL_CreateContext(call->window);
+}
+
+static void call_make_current(void *argument)
+{
+	struct context_call *call = argument;
+
+	call->result = SDL_GL_MakeCurrent(call->window, call->context);
+}
+
+static void call_set_swap_interval(void *argument)
+{
+	struct context_call *call = argument;
+
+	call->result = SDL_GL_SetSwapInterval(call->interval);
+}
+
 uint32_t host_sdl_gl_create_context(uint32_t window)
 {
 	SDL_Window *object = handle_get(window, _handle_window);
 
-	return object ? handle_new(_handle_context, SDL_GL_CreateContext(object)) : 0;
+	if (!object)
+		return 0;
+	if (host_gl_threaded())
+	{
+		struct context_call call = { object, NULL, 0, 0 };
+
+		host_gl_thread_call(call_create_context, &call);
+		return handle_new(_handle_context, call.context);
+	}
+	return handle_new(_handle_context, SDL_GL_CreateContext(object));
 }
 
 int host_sdl_gl_make_current(uint32_t window, uint32_t context)
 {
+	if (host_gl_threaded())
+	{
+		struct context_call call = { handle_get(window, _handle_window), handle_get(context, _handle_context), 0, 0 };
+
+		host_gl_thread_call(call_make_current, &call);
+		return call.result;
+	}
 	return SDL_GL_MakeCurrent(handle_get(window, _handle_window), handle_get(context, _handle_context));
 }
 
 int host_sdl_gl_set_swap_interval(int interval)
 {
+	if (host_gl_threaded())
+	{
+		struct context_call call = { NULL, NULL, interval, 0 };
+
+		host_gl_thread_call(call_set_swap_interval, &call);
+		return call.result;
+	}
 	return SDL_GL_SetSwapInterval(interval);
 }
 
 int host_sdl_gl_swap_window(uint32_t window)
 {
 	SDL_Window *object = handle_get(window, _handle_window);
+	int result;
 
-	return object ? SDL_GL_SwapWindow(object) : 0;
+	if (!object)
+		return 0;
+	if (host_gl_threaded())
+	{
+		host_gl_thread_swap(object);
+		return 1;
+	}
+	result = SDL_GL_SwapWindow(object);
+	host_perf_presented();
+	return result;
 }
 
 /* ---------- events */
@@ -204,7 +272,10 @@ int host_sdl_poll_event(void *event)
 {
 	SDL_Event host_event;
 
-	if (!SDL_PollEvent(&host_event))
+	/* (with the GL thread, that thread pumps the events, as the one with
+	the context must on Android: this only takes them from SDL's queue) */
+	if (host_gl_threaded() ? SDL_PeepEvents(&host_event, 1, SDL_GETEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST) <= 0 :
+		!SDL_PollEvent(&host_event))
 		return 0;
 	/* the layouts agree except for the pointers of text, drop and user
 	events, which the guest does not read */
@@ -340,6 +411,8 @@ static void *audio_thread(void *context)
 {
 	struct audio_binding *binding = context;
 
+	/* (the mixer's thread: its core and priority, host_perf.c) */
+	host_perf_thread(HOST_PERF_ROLE_AUDIO);
 	pthread_mutex_lock(&binding->lock);
 	for (;;)
 	{

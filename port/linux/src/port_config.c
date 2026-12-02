@@ -91,6 +91,13 @@ Ctrl+D, which moving and crouching would press, from the browser) */
 a phone's GPU draws with time to spare, elsewhere the window's resolution */
 #ifdef HALO_ANDROID
 #define RESOLUTION_SCALING "\"original\""
+/* (what the 32-bit ARM app turns on: port/android/host/host_main.c has the
+same defaults) */
+#ifdef HALO_ARM32_GUEST
+#define ANDROID_32BIT_DEFAULT "true"
+#else
+#define ANDROID_32BIT_DEFAULT "false"
+#endif
 #else
 #define RESOLUTION_SCALING "\"native\""
 #endif
@@ -1345,6 +1352,28 @@ static const struct config_setting config_settings[] =
 		"Log texture uploads." },
 	{ "debug.texture_no_cache", _config_boolean, "false", "HALO_TEXTURE_NO_CACHE", _environment_set_is_true, _platform_all,
 		"Upload textures again every time they are used." },
+	{ "display.gl_thread", _config_boolean, ANDROID_32BIT_DEFAULT, NULL, _environment_value, _platform_android,
+		"Run the GPU driver on a thread of its own: the game's OpenGL ES calls\n"
+		"are queued for it, so the driver's work is on another processor core\n"
+		"(port/android/host/host_gl_thread.c). On by default in the 32-bit app.\n"
+		"Read by the app from the file." },
+	{ "debug.thread_placement", _config_boolean, ANDROID_32BIT_DEFAULT, NULL, _environment_value, _platform_android,
+		"Keep the game's thread, the GL thread and the sound mixer's thread each on\n"
+		"a processor core of its own, on a device with four or more\n"
+		"(port/android/host/host_perf.c). On by default in the 32-bit app. Read\n"
+		"by the app from the file." },
+	{ "debug.mixer_handoff", _config_boolean, "true", NULL, _environment_value, _platform_all,
+		"The sound mixer gives its lock to the game between two voices, so that\n"
+		"the game does not wait for a whole mix (port/linux/src/dsound_sdl.c);\n"
+		"false to compare." },
+	{ "debug.save_folder", _config_string, "\"save\"", NULL, _environment_value, _platform_android,
+		"The folder of the saved games, in the data folder: another name (letters,\n"
+		"digits, _) for a test run that must leave the player's saves alone. Read\n"
+		"by the app from the file." },
+	{ "debug.remove_folder", _config_string, "\"\"", NULL, _environment_value, _platform_android,
+		"A test run's folder of the data folder that the app removes when it\n"
+		"starts (adb cannot: its files are the app's); not save, maps,\n"
+		"custom_maps, mcc_maps or mods. Read by the app from the file." },
 	{ "debug.sample_seconds", _config_real, "0.0", "HALO_SAMPLE", _environment_value, _platform_android,
 		"Log where every game thread is this often, in seconds (read by the\n"
 		"app, port/android/host/host_debug.c); 0 never." },
