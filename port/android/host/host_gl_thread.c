@@ -19,8 +19,8 @@ and runs while the game's thread goes on with the frame.
 - A texture's texels are queued with a copy too, where the host knows
   their size (the compressed formats, which say it, and the texel formats
   the renderer uploads): a texture the game brings in while it plays is a
-  call for every one of its levels, and each was a wait. Its name comes
-  from names made ahead (host_gl_threaded_glGenTextures).
+  call for every one of its levels, and each was a wait. Its name, and a
+  buffer's, comes from names made ahead (pooled_names).
 - Any other call (one that returns something, reads something back, or
   passes memory of a size the host does not know) is made by the thread while
   the caller waits for it: it sees the guest's memory as it is at the call,
@@ -1008,35 +1008,55 @@ void GL_APIENTRY host_gl_threaded_glCompressedTexImage3D(GLenum target, GLint le
 	host_gl_queue_commit();
 }
 
-/* Textures' names, made a number at a time: making one is a call that
-returns something, so each was a wait, at the head of every texture the game
-brings in. A name made and not yet given out is only a number the driver
-keeps aside. (One thread asks, the one that queues the calls.) */
-#define TEXTURE_NAMES 64
+/* Textures' and buffers' names, made a number at a time: making one is a
+call that returns something, so each was a wait, at the head of every
+texture the game brings in and of every model's vertices first drawn. A name
+made and not yet given out is only a number the driver keeps aside. (One
+thread asks, the one that queues the calls.) */
+#define POOLED_NAMES 64
 
-static GLuint texture_names[TEXTURE_NAMES];
-static unsigned int texture_names_left;
-
-static void call_gen_textures(void *context)
+struct name_pool
 {
-	(void)context;
-	memset(texture_names, 0, sizeof(texture_names));
-	glGenTextures(TEXTURE_NAMES, texture_names);
+	void (GL_APIENTRY *make)(GLsizei count, GLuint *names);
+	GLuint names[POOLED_NAMES];
+	unsigned int left;
+};
+
+static void call_make_names(void *context)
+{
+	struct name_pool *pool = context;
+
+	memset(pool->names, 0, sizeof(pool->names));
+	pool->make(POOLED_NAMES, pool->names);
 }
 
-void GL_APIENTRY host_gl_threaded_glGenTextures(GLsizei count, GLuint *names)
+static void pooled_names(struct name_pool *pool, GLsizei count, GLuint *names)
 {
 	GLsizei index;
 
 	for (index = 0; names && index < count; index++)
 	{
-		if (!texture_names_left)
+		if (!pool->left)
 		{
-			host_gl_thread_call(call_gen_textures, NULL);
-			texture_names_left = TEXTURE_NAMES;
+			host_gl_thread_call(call_make_names, pool);
+			pool->left = POOLED_NAMES;
 		}
-		names[index] = texture_names[--texture_names_left];
+		names[index] = pool->names[--pool->left];
 	}
+}
+
+void GL_APIENTRY host_gl_threaded_glGenTextures(GLsizei count, GLuint *names)
+{
+	static struct name_pool pool = { glGenTextures };
+
+	pooled_names(&pool, count, names);
+}
+
+void GL_APIENTRY host_gl_threaded_glGenBuffers(GLsizei count, GLuint *names)
+{
+	static struct name_pool pool = { glGenBuffers };
+
+	pooled_names(&pool, count, names);
 }
 
 static void register_own(void)

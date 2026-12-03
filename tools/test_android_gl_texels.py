@@ -9,8 +9,8 @@ test's own, on one thread: the driver must be given the texels as they were
 at the call (the caller's memory is changed straight after it), in the order
 of the calls; the host's blocks must be freed and counted down; the blocks
 held must stay under their limit by a call that is waited for; texels of a
-size the host does not know must be waited for; and names must be made a
-number at a time, each given out once.
+size the host does not know must be waited for; and textures' and buffers'
+names must be made a number at a time, each given out once.
 """
 from pathlib import Path
 import os
@@ -142,11 +142,16 @@ static void glCompressedTexImage3D(GLenum target, GLint level, GLenum internal, 
 {
 	note(5, level, data, (size_t)size);
 }
-static GLuint next_name = 1;
+static GLuint next_name = 1, next_buffer = 1;
 static void glGenTextures(GLsizei count, GLuint *names)
 {
 	while (count-- > 0)
 		*names++ = next_name++;
+}
+static void glGenBuffers(GLsizei count, GLuint *names)
+{
+	while (count-- > 0)
+		*names++ = next_buffer++;
 }
 
 #define malloc test_malloc
@@ -271,6 +276,15 @@ int main(int argc, char **argv)
 			for (other = 0; other < index; other++)
 				CHECK(names[other] != names[index], "a name was given out twice");
 		}
+		/* (buffers' names are others, made by their own calls) */
+		host_gl_threaded_glGenBuffers(70, names);
+		CHECK(waits == 5, "70 buffers' names: not two more calls waited for");
+		for (index = 0; index < 70; index++)
+		{
+			CHECK(names[index] && names[index] <= 128, "a buffer's name is not one the driver made for buffers");
+			for (other = 0; other < index; other++)
+				CHECK(names[other] != names[index], "a buffer's name was given out twice");
+		}
 	}
 	else
 	{
@@ -291,7 +305,7 @@ NEGATIVE_CONTROLS = {
     # a size guessed for texels whose rows may be padded
     "size-guessed": (("\telse\n\t\treturn 0;\n\tsize *= (uint64_t)width", "\telse\n\t\tsize = 3;\n\tsize *= (uint64_t)width"), "unknown"),
     # a name for every call
-    "names-one-at-a-time": (("texture_names_left = TEXTURE_NAMES;", "texture_names_left = 1;"), "names"),
+    "names-one-at-a-time": (("pool->left = POOLED_NAMES;", "pool->left = 1;"), "names"),
 }
 
 
@@ -313,16 +327,15 @@ def under_test(fault=None):
     source = (ROOT / "port/android/host/host_gl_thread.c").read_text(encoding="latin-1").replace("\r\n", "\n")
     parts = [block(source, "enum\n{\n\t_operation_skip")]
     parts += [line(source, start) for start in ("#define TEXELS_QUEUE_BYTES", "#define TEXELS_HELD_BYTES",
-        "static volatile uint32_t texels_held", "#define TEXTURE_NAMES", "static GLuint texture_names[",
-        "static unsigned int texture_names_left")]
-    parts += [block(source, "struct " + name + "\n{") for name in ("image_call", "sub_image_call", "compressed_call")]
+        "static volatile uint32_t texels_held", "#define POOLED_NAMES")]
+    parts += [block(source, "struct " + name + "\n{") for name in ("image_call", "sub_image_call", "compressed_call", "name_pool")]
     parts += [function(source, name) for name in ("texels_size", "reserve_texels", "texels_of", "texels_done",
         "call_tex_image2d", "call_tex_image3d", "run_tex_image2d", "host_gl_threaded_glTexImage2D",
         "run_tex_image3d", "host_gl_threaded_glTexImage3D", "run_texels_image2d", "run_texels_image3d",
         "call_tex_sub_image2d", "run_texels_sub_image2d", "host_gl_threaded_glTexSubImage2D",
         "call_compressed_image2d", "call_compressed_image3d", "run_compressed_image2d", "run_compressed_image3d",
         "host_gl_threaded_glCompressedTexImage2D", "host_gl_threaded_glCompressedTexImage3D",
-        "call_gen_textures", "host_gl_threaded_glGenTextures")]
+        "call_make_names", "pooled_names", "host_gl_threaded_glGenTextures", "host_gl_threaded_glGenBuffers")]
     code = "\n".join(parts)
     if fault:
         code = mutated(code, *fault)

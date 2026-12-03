@@ -15,7 +15,7 @@ function in the Android list in port/linux/src/gl.h this writes
 
 The functions in QUEUED_BY_HAND take pointers to data the host copies into
 the queue (uniforms, vertex data, lists of names, textures' texels), or give
-out what the host made ahead (textures' names); they are written out in
+out what the host made ahead (textures' and buffers' names); they are written out in
 host_gl_thread.c. An OFFSET_POINTERS argument is an offset into the bound
 buffer, not memory: it is queued as a number (the renderer has no client-side
 arrays on OpenGL ES: port/linux/src/d3d8_gl.c).
@@ -35,7 +35,7 @@ QUEUED_BY_HAND = {
     "glSamplerParameterfv", "glTexParameterfv", "glTexParameteriv", "glDrawBuffers",
     "glInvalidateFramebuffer", "glDeleteTextures", "glDeleteBuffers", "glDeleteFramebuffers",
     "glDeleteRenderbuffers", "glTexImage2D", "glTexImage3D", "glTexSubImage2D",
-    "glCompressedTexImage2D", "glCompressedTexImage3D", "glGenTextures",
+    "glCompressedTexImage2D", "glCompressedTexImage3D", "glGenTextures", "glGenBuffers",
 }
 # (function, parameter index): a buffer offset passed as a pointer
 OFFSET_POINTERS = {
