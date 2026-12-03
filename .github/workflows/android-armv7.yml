@@ -1,0 +1,32 @@
+name: Android armeabi-v7a
+
+# Upstream's own tests at the commit the armv7 branch started from, on the
+# runner the armv7 branch's tests use: which of them fail there without any
+# of the branch's changes.
+on:
+  workflow_dispatch:
+    inputs:
+      abi:
+        description: "Unused here"
+        type: string
+        default: armeabi-v7a
+      config:
+        description: "Unused here"
+        type: string
+        default: release
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the tests' needs
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q python3-pytest gcc-multilib python3-numpy python3-scipy python3-pil
+          clang --version
+
+      - name: Test the engine harness and the sound code
+        run: python3 -m pytest -q tools/harness tools/test_loading_chant.py
