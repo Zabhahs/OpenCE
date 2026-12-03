@@ -116,6 +116,12 @@ int host_gl_has_extension(const char *name);
 /* copies size bytes at offset of a GL buffer object into data, waiting for
 the GPU's writes to it */
 void host_gl_read_buffer(unsigned int buffer, unsigned int offset, unsigned int size, void *data);
+/* the same copy without the wait: made where the call stands among the
+frame's GL calls and kept by the host, for host_gl_read_buffer_result to
+hand over at a later present (1 with the bytes and the serial the read was
+asked with, 0 while there is no result) */
+void host_gl_read_buffer_later(unsigned int buffer, unsigned int offset, unsigned int size, unsigned int serial);
+int host_gl_read_buffer_result(void *data, unsigned int size, unsigned int *serial);
 /* unsynchronized write into the buffer bound to target */
 void host_gl_buffer_write(unsigned int target, unsigned int offset, unsigned int size, const void *data);
 /* fences the GPU work queued so far as that of ring slot `slot`; waits for

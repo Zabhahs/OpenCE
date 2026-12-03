@@ -19,7 +19,12 @@ and runs while the game's thread goes on with the frame.
 - Any other call (one that returns something, reads something back, or
   uploads a texture from the guest's memory) is made by the thread while
   the caller waits for it: it sees the guest's memory as it is at the call,
-  as without the thread. These are few in a frame.
+  as without the thread. The caller waits for everything queued before the
+  call as well, so a frame in play must have none: the renderer's one read
+  of every frame, the visibility tests' counts, is queued and collected at
+  a later present (host_gl.c's host_gl_read_buffer_later). What is left
+  makes or fills GL objects (textures, programs, render targets), and the
+  log's PERF line counts each (waits gl_call, host_perf.c).
 - A present is queued too. The game's thread then waits only while a whole
   earlier frame is still queued, so it is never more than a frame ahead.
 
@@ -83,8 +88,8 @@ enum
 	NUMBER_OF_OWN_OPERATIONS
 };
 
-/* (host_gl.c's helpers have the three operations below the generated ones) */
-_Static_assert(NUMBER_OF_OWN_OPERATIONS <= HOST_GL_OPERATION_GENERATED - 3, "the generated operations start too low");
+/* (host_gl.c's helpers have the four operations below the generated ones) */
+_Static_assert(NUMBER_OF_OWN_OPERATIONS <= HOST_GL_OPERATION_GENERATED - 4, "the generated operations start too low");
 void host_gl_helpers_register(void);
 
 static int threaded;
@@ -253,7 +258,7 @@ static void wait_for_room(uint32_t slots)
 		sched_yield();
 	}
 	if (since)
-		host_perf_waited(host_perf_now() - since);
+		host_perf_waited(HOST_PERF_WAIT_GL_QUEUE, host_perf_now() - since);
 }
 
 union host_gl_slot *host_gl_queue_reserve(unsigned int operation, unsigned int slots)
@@ -333,18 +338,17 @@ void host_gl_thread_call(void (*function)(void *), void *context)
 	call.function = function;
 	call.context = context;
 	call.done = 0;
+	/* (the whole of the wait is counted, the spinning too) */
+	since = host_perf_stats() ? host_perf_now() : 0;
 	slots = host_gl_queue_reserve(_operation_call, 1);
 	slots[0].p = &call;
 	host_gl_queue_commit();
 	for (round = 0; round < SPIN_ROUNDS && !__atomic_load_n(&call.done, __ATOMIC_ACQUIRE); round++)
 		relax();
-	if (__atomic_load_n(&call.done, __ATOMIC_ACQUIRE))
-		return;
-	since = host_perf_stats() ? host_perf_now() : 0;
 	while (!__atomic_load_n(&call.done, __ATOMIC_SEQ_CST))
 		futex_wait(&call.done, 0, -1);
 	if (since)
-		host_perf_waited(host_perf_now() - since);
+		host_perf_waited(HOST_PERF_WAIT_GL_CALL, host_perf_now() - since);
 }
 
 /* ---------- presents */
@@ -352,10 +356,13 @@ void host_gl_thread_call(void (*function)(void *), void *context)
 static void run_swap(const union host_gl_slot *arguments)
 {
 	SDL_GL_SwapWindow((SDL_Window *)arguments[0].p);
-	host_perf_presented();
-	pump_events();
+	/* (the game's thread, if it waits for this frame, goes on before the
+	events are pumped: while the app is paused the pump does not return, and
+	the game's thread then stops at its next present but one) */
 	__atomic_fetch_add(&swaps_done, 1, __ATOMIC_SEQ_CST);
 	futex_wake(&swaps_done);
+	host_perf_presented();
+	pump_events();
 }
 
 void host_gl_thread_swap(void *window)
@@ -374,7 +381,7 @@ void host_gl_thread_swap(void *window)
 		futex_wait(&swaps_done, done, 100);
 	}
 	if (since)
-		host_perf_waited(host_perf_now() - since);
+		host_perf_waited(HOST_PERF_WAIT_GL_FRAME, host_perf_now() - since);
 }
 
 /* ---------- calls queued with their data

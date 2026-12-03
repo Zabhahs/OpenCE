@@ -27,9 +27,29 @@ int host_perf_stats(void);
 void host_perf_thread(int role);
 /* on the thread that has the GL context, after each present */
 void host_perf_presented(void);
-/* a monotonic clock, and time the game's thread spent waiting for the GL
-thread (host_gl_thread.c), for the report */
+/* what the game's thread can be held up by, each counted for the report:
+a GL call it has to wait for (host_gl_thread.c), a frame still queued ahead
+of its present, a full queue, a misaligned access the host performs
+(host_memory.c), and, told by the guest (host_perf_guest_waited): the
+mixer's lock, a texture not yet read from the disk, the frame limiter's
+sleep */
+enum
+{
+	HOST_PERF_WAIT_GL_CALL,
+	HOST_PERF_WAIT_GL_FRAME,
+	HOST_PERF_WAIT_GL_QUEUE,
+	HOST_PERF_WAIT_TRAP,
+	HOST_PERF_WAIT_AUDIO,
+	HOST_PERF_WAIT_DISK,
+	HOST_PERF_WAIT_PACING,
+	HOST_PERF_WAITS
+};
+
+/* a monotonic clock, and one wait of the game's thread that took this long
+(spinning counts: the thread was held up either way) */
 uint64_t host_perf_now(void);
-void host_perf_waited(uint64_t nanoseconds);
+void host_perf_waited(int kind, uint64_t nanoseconds);
+/* (the guest's import: kinds from HOST_PERF_WAIT_AUDIO on) */
+void host_perf_guest_waited(uint32_t kind, uint32_t nanoseconds);
 
 #endif

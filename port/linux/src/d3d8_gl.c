@@ -1014,6 +1014,8 @@ vertices. */
 #define INDEX_BUFFER_SIZE (8 * 1024 * 1024)
 #endif
 #define VISIBILITY_TEST_SLOTS 4096
+/* how many frames' lists of visibility tests are kept for their counts (GLES) */
+#define VISIBILITY_LIST_RING 8
 
 #ifndef HALO_GLES
 #define VISIBILITY_BATCH_COUNT 3
@@ -1152,13 +1154,23 @@ struct gl_device
 	Turnip). Instead, at the end of each frame the GPU copies them into the
 	frame's snapshot buffer of the stream ring, and the frame's tests (each
 	a result slot and its counter) are listed with it. Once its fence has
-	passed (two frames on, D3DDevice_Present) the CPU reads the snapshot
-	into counter_values and gives each listed slot its count: a result is
-	the latest count known, as the desktop query readback gives. */
+	passed (two frames on, D3DDevice_Present) the snapshot is read into
+	counter_values and each listed slot given its count: a result is the
+	latest count known, as the desktop query readback gives.
+
+	The read is asked for at that present and collected at a later one
+	(host_gl_read_buffer_later): where the GL calls are made by a thread of
+	their own (Android's display.gl_thread) a read waited for would hold
+	this thread until that one had made every call of the frame and
+	presented it. So the lists are a ring of their own, by frame
+	(visibility_frame, each list with the frame it is of), long enough
+	that a frame's list is still there when its counts come. */
 	GLuint counter_snapshots[STREAM_BUFFER_RING];
-	unsigned short ring_tests[STREAM_BUFFER_RING][VISIBILITY_TEST_SLOTS][2];
-	ULONGLONG ring_test_numbers[STREAM_BUFFER_RING][VISIBILITY_TEST_SLOTS];
-	unsigned long ring_test_count[STREAM_BUFFER_RING];
+	unsigned short ring_tests[VISIBILITY_LIST_RING][VISIBILITY_TEST_SLOTS][2];
+	ULONGLONG ring_test_numbers[VISIBILITY_LIST_RING][VISIBILITY_TEST_SLOTS];
+	unsigned long ring_test_count[VISIBILITY_LIST_RING];
+	unsigned int ring_test_frames[VISIBILITY_LIST_RING];
+	unsigned long visibility_frame;
 	GLuint counter_values[VISIBILITY_TEST_SLOTS];
 	GLuint visibility_latest[VISIBILITY_TEST_SLOTS];
 #else
@@ -3300,15 +3312,16 @@ HRESULT WINAPI D3DDevice_EndVisibilityTest(DWORD index)
 #ifdef HALO_GLES
 	if (xgpu_capabilities.atomic_counters)
 	{
-		unsigned long *count = &device.ring_test_count[device.buffer_ring];
+		unsigned long list = device.visibility_frame % VISIBILITY_LIST_RING;
+		unsigned long *count = &device.ring_test_count[list];
 
 		/* (a slot tested twice in a frame is listed twice: the later
 		counter, resolved after, wins) */
 		if (*count < VISIBILITY_TEST_SLOTS)
 		{
-			device.ring_tests[device.buffer_ring][*count][0] = (unsigned short)index;
-			device.ring_tests[device.buffer_ring][*count][1] = (unsigned short)device.counter_active;
-			device.ring_test_numbers[device.buffer_ring][*count] = test;
+			device.ring_tests[list][*count][0] = (unsigned short)index;
+			device.ring_tests[list][*count][1] = (unsigned short)device.counter_active;
+			device.ring_test_numbers[list][*count] = test;
 			(*count)++;
 		}
 		device.query_pending[index] = TRUE;
@@ -7992,23 +8005,42 @@ void WINAPI D3DDevice_Present(CONST RECT *source_rectangle, CONST RECT *destinat
 		host_gl_fence_frame((unsigned int)device.buffer_ring);
 		device.buffer_ring = (device.buffer_ring + 1) % STREAM_BUFFER_RING;
 		host_gl_wait_frame((unsigned int)device.buffer_ring);
-		if (xgpu_capabilities.atomic_counters && device.ring_test_count[device.buffer_ring])
+		if (xgpu_capabilities.atomic_counters && device.ring_test_count[(device.visibility_frame + VISIBILITY_LIST_RING -
+			(STREAM_BUFFER_RING - 1)) % VISIBILITY_LIST_RING])
 		{
-			unsigned long ring = device.buffer_ring;
-			unsigned long test;
+			/* the GPU has passed the fence of the frame this slot's
+			snapshot is of (the wait above, where the GL calls are made),
+			so its copy is complete: the read, for a later present */
+			host_gl_read_buffer_later(device.counter_snapshots[device.buffer_ring], 0, VISIBILITY_TEST_SLOTS * sizeof(GLuint),
+				(unsigned int)(device.visibility_frame - (STREAM_BUFFER_RING - 1)));
+		}
+		if (xgpu_capabilities.atomic_counters)
+		{
+			unsigned int frame;
+			unsigned long list, test;
 
-			/* the GPU has passed that frame's fence: its copy is complete,
-			and the slot is free for this frame's tests */
-			host_gl_read_buffer(device.counter_snapshots[ring], 0, VISIBILITY_TEST_SLOTS * sizeof(GLuint),
-				device.counter_values);
-			for (test = 0; test < device.ring_test_count[ring]; test++)
+			/* the counts that have come (without a GL thread, the ones
+			just asked for), to the tests of the frame they are of */
+			while (host_gl_read_buffer_result(device.counter_values, sizeof(device.counter_values), &frame))
 			{
-				device.visibility_latest[device.ring_tests[ring][test][0]] =
-					device.counter_values[device.ring_tests[ring][test][1]];
-				device.visibility_counted[device.ring_tests[ring][test][0]] =
-					device.ring_test_numbers[ring][test];
+				list = frame % VISIBILITY_LIST_RING;
+				if (device.ring_test_frames[list] != frame)
+					continue;
+				for (test = 0; test < device.ring_test_count[list]; test++)
+				{
+					device.visibility_latest[device.ring_tests[list][test][0]] =
+						device.counter_values[device.ring_tests[list][test][1]];
+					device.visibility_counted[device.ring_tests[list][test][0]] =
+						device.ring_test_numbers[list][test];
+				}
+				device.ring_test_count[list] = 0;
 			}
-			device.ring_test_count[ring] = 0;
+			/* the next frame's list (one whose counts never came is
+			dropped: its slots keep the counts they had) */
+			device.visibility_frame++;
+			list = device.visibility_frame % VISIBILITY_LIST_RING;
+			device.ring_test_frames[list] = (unsigned int)device.visibility_frame;
+			device.ring_test_count[list] = 0;
 		}
 		device.stream_buffer = device.stream_buffers[device.buffer_ring];
 		device.index_buffer = device.index_buffers[device.buffer_ring];

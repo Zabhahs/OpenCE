@@ -2,9 +2,11 @@ name: Android armeabi-v7a
 
 # The 32-bit Android build (configure.py --android-abi=armeabi-v7a, for
 # devices whose Android is 32-bit only: port/android/README.md), on the
-# armv7 branch: the debug APK, the guest image's link map and the build's
-# log, as artifacts. Started by hand, it can also build arm64-v8a, to check
-# that a change to the 32-bit build left the 64-bit one as it was.
+# armv7 branch: the debug and release APKs, the guest image's link map and
+# the build's log, as artifacts, and the tests of the host's and the
+# platform layer's code that run on the runner itself. Started by hand, it
+# builds one configuration, and can build arm64-v8a, to check that a change
+# to the 32-bit build left the 64-bit one as it was.
 on:
   push:
     branches:
@@ -33,7 +35,7 @@ on:
         default: ""
 
 concurrency:
-  group: android-armv7-${{ github.ref }}-${{ inputs.abi || 'armeabi-v7a' }}-${{ inputs.config || 'debug' }}
+  group: android-armv7-${{ github.ref }}-${{ inputs.abi || 'armeabi-v7a' }}-${{ inputs.config || 'both' }}
   cancel-in-progress: true
 
 permissions:
@@ -45,7 +47,6 @@ env:
   CCACHE_BASEDIR: ${{ github.workspace }}
   CCACHE_MAXSIZE: 1G
   HALO_ABI: ${{ inputs.abi || 'armeabi-v7a' }}
-  HALO_CONFIG: ${{ inputs.config || 'debug' }}
   HALO_GUEST_FLAGS: ${{ inputs.guest_flags || '' }}
 
 jobs:
@@ -53,6 +54,12 @@ jobs:
     # The runner image has the Android SDK and NDK, a JDK and CMake.
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        config: ${{ fromJSON(inputs.config && format('["{0}"]', inputs.config) || '["debug", "release"]') }}
+    env:
+      HALO_CONFIG: ${{ matrix.config }}
     steps:
       - name: Install the toolchain
         run: |
@@ -146,8 +153,25 @@ jobs:
           path: build/android/halo_guest.elf
           retention-days: 7
 
-      # the mixer's vector paths against its scalar ones, bit for bit
-      # (tools/test_audio_vector.py; the guest's own are 32-bit ARM code,
-      # which this runner cannot run)
+  # What can be checked without the device: the host's and the platform
+  # layer's code compiled for the runner against stand-ins (tools/test_*.py).
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the tests' needs
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q python3-pytest gcc-multilib
+          clang --version
+
+      # the mixer's vector paths against its scalar ones, bit for bit (the
+      # guest's own are 32-bit ARM code, which this runner cannot run)
       - name: Test the mixer's vector paths
         run: python3 tools/test_audio_vector.py
+
+      - name: Test the Android host and renderer
+        run: |
+          python3 -m pytest -q tools/test_android_asm_convert.py tools/test_android_mirror_uploads.py             tools/test_android_frame_fences.py tools/test_android_static_geometry.py tools/test_android_render_policy.py             tools/test_android_ce_texture_cache.py tools/test_host_watch_hash.py

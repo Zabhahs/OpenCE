@@ -79,6 +79,36 @@ static void glBufferSubData(uint32_t target, uint32_t offset, uint32_t size, con
 }
 static void glUnmapBuffer(uint32_t target) { CHECK(target == 1); }
 
+/* (no GL thread here: the functions make their calls themselves, as with
+display.gl_thread off) */
+union host_gl_slot { intptr_t i; float f; const void *p; };
+struct helper_call { uint32_t a, b, c; void *pointer; int index; int result; };
+#define HOST_GL_QUEUE_BYTES (1024 * 1024)
+enum { _helper_buffer_write, _helper_fence_frame, _helper_wait_frame };
+static void fence_frame_now(uint32_t slot);
+static void wait_frame_now(uint32_t slot);
+static void buffer_write_now(uint32_t target, uint32_t offset, uint32_t size, const void *data);
+static int host_gl_threaded(void) { return 0; }
+static union host_gl_slot *host_gl_queue_reserve(unsigned int operation, unsigned int slots)
+{
+	(void)operation; (void)slots;
+	CHECK(0);
+	return NULL;
+}
+static union host_gl_slot *host_gl_queue_reserve_bytes(unsigned int operation, unsigned int slots, const void *bytes, size_t size)
+{
+	(void)operation; (void)slots; (void)bytes; (void)size;
+	CHECK(0);
+	return NULL;
+}
+static void host_gl_queue_commit(void) { CHECK(0); }
+static void call_buffer_write(void *context) { (void)context; CHECK(0); }
+static void host_gl_thread_call(void (*function)(void *), void *context)
+{
+	(void)function; (void)context;
+	CHECK(0);
+}
+
 #include "frame_fences.inc"
 
 int main(int argc, char **argv)

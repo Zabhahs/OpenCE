@@ -57,6 +57,35 @@ void host_gl_read_buffer(unsigned int buffer, unsigned int offset, unsigned int 
 	glBindBuffer(GL_COPY_READ_BUFFER, 0);
 }
 
+/* (the same, for the renderer's present, which collects what it asked for:
+here the read is made at once and collected by the same present) */
+static unsigned int read_result[4096];
+static unsigned int read_result_size;
+static unsigned int read_result_serial;
+static int read_result_ready;
+
+void host_gl_read_buffer_later(unsigned int buffer, unsigned int offset, unsigned int size, unsigned int serial)
+{
+	if (size > sizeof(read_result))
+		size = sizeof(read_result);
+	host_gl_read_buffer(buffer, offset, size, read_result);
+	read_result_size = size;
+	read_result_serial = serial;
+	read_result_ready = 1;
+}
+
+int host_gl_read_buffer_result(void *data, unsigned int size, unsigned int *serial)
+{
+	if (!read_result_ready)
+		return 0;
+	if (size > read_result_size)
+		size = read_result_size;
+	memcpy(data, read_result, size);
+	*serial = read_result_serial;
+	read_result_ready = 0;
+	return 1;
+}
+
 /* A WebGL buffer write is a copy the browser orders with the draws around
 it: a draw already made reads what it was given. (WebGL on Metal waits for
 the GPU first when a queued draw reads the buffer, so the renderer writes

@@ -42,15 +42,17 @@ struct helper_call
 static void get_string_now(uint32_t name, int index, char *buffer, uint32_t size);
 static int has_extension_now(const char *name);
 static void read_buffer_now(uint32_t buffer, uint32_t offset, uint32_t size, void *data);
+static void read_buffer_later_now(uint32_t buffer, uint32_t offset, uint32_t size, uint32_t serial);
 static void buffer_write_now(uint32_t target, uint32_t offset, uint32_t size, const void *data);
 static void fence_frame_now(uint32_t slot);
 static void wait_frame_now(uint32_t slot);
 
 enum
 {
-	_helper_buffer_write = HOST_GL_OPERATION_GENERATED - 3,
+	_helper_buffer_write = HOST_GL_OPERATION_GENERATED - 4,
 	_helper_fence_frame,
-	_helper_wait_frame
+	_helper_wait_frame,
+	_helper_read_buffer_later
 };
 
 static void call_get_string(void *context)
@@ -96,12 +98,18 @@ static void run_wait_frame(const union host_gl_slot *a)
 	wait_frame_now((uint32_t)a[0].i);
 }
 
+static void run_read_buffer_later(const union host_gl_slot *a)
+{
+	read_buffer_later_now((uint32_t)a[0].i, (uint32_t)a[1].i, (uint32_t)a[2].i, (uint32_t)a[3].i);
+}
+
 /* (host_gl_thread.c's start) */
 void host_gl_helpers_register(void)
 {
 	host_gl_thread_register(_helper_buffer_write, run_buffer_write);
 	host_gl_thread_register(_helper_fence_frame, run_fence_frame);
 	host_gl_thread_register(_helper_wait_frame, run_wait_frame);
+	host_gl_thread_register(_helper_read_buffer_later, run_read_buffer_later);
 }
 
 void host_gl_get_string(uint32_t name, int index, char *buffer, uint32_t size)
@@ -189,6 +197,78 @@ static void read_buffer_now(uint32_t buffer, uint32_t offset, uint32_t size, voi
 		memset(data, 0, size);
 	}
 	glBindBuffer(GL_COPY_READ_BUFFER, 0);
+}
+
+/* The same copy without the wait: the read is made where it stands among the
+frame's calls (on the GL thread, with display.gl_thread, after the wait for
+the GPU that the renderer queues before it), into one of a few results kept
+here, and the guest collects it at a later present with
+host_gl_read_buffer_result. A present of the game's thread then waits for
+nothing the GL thread has yet to do: with the read waited for, as it was,
+the game's thread slept at every present with a visibility test until the
+GL thread had made all of that frame's calls and presented it, and the two
+threads ran one after the other where they were meant to overlap.
+
+One thread writes results (the one with the context) and one reads them.
+A result nobody has collected after READ_RESULTS more are dropped. */
+#define READ_RESULTS 4
+#define READ_RESULT_BYTES 16384
+
+static struct
+{
+	uint32_t serial;
+	uint32_t size;
+	unsigned char bytes[READ_RESULT_BYTES];
+} read_results[READ_RESULTS];
+static volatile uint32_t read_results_written;
+static volatile uint32_t read_results_taken;
+
+void host_gl_read_buffer_later(uint32_t buffer, uint32_t offset, uint32_t size, uint32_t serial)
+{
+	if (host_gl_threaded())
+	{
+		union host_gl_slot *slots = host_gl_queue_reserve(_helper_read_buffer_later, 4);
+
+		slots[0].i = (intptr_t)buffer;
+		slots[1].i = (intptr_t)offset;
+		slots[2].i = (intptr_t)size;
+		slots[3].i = (intptr_t)serial;
+		host_gl_queue_commit();
+		return;
+	}
+	read_buffer_later_now(buffer, offset, size, serial);
+}
+
+static void read_buffer_later_now(uint32_t buffer, uint32_t offset, uint32_t size, uint32_t serial)
+{
+	uint32_t written = read_results_written;
+	uint32_t slot = written % READ_RESULTS;
+
+	if (written - __atomic_load_n(&read_results_taken, __ATOMIC_ACQUIRE) >= READ_RESULTS)
+		return;
+	if (size > READ_RESULT_BYTES)
+		size = READ_RESULT_BYTES;
+	read_buffer_now(buffer, offset, size, read_results[slot].bytes);
+	read_results[slot].serial = serial;
+	read_results[slot].size = size;
+	__atomic_store_n(&read_results_written, written + 1, __ATOMIC_RELEASE);
+}
+
+/* the oldest result not yet collected: 1 with its bytes in data (size of
+them at most) and the serial its read was asked with, 0 if there is none */
+int host_gl_read_buffer_result(void *data, uint32_t size, uint32_t *serial)
+{
+	uint32_t taken = read_results_taken;
+	uint32_t slot = taken % READ_RESULTS;
+
+	if (taken == __atomic_load_n(&read_results_written, __ATOMIC_ACQUIRE))
+		return 0;
+	if (size > read_results[slot].size)
+		size = read_results[slot].size;
+	memcpy(data, read_results[slot].bytes, size);
+	*serial = read_results[slot].serial;
+	__atomic_store_n(&read_results_taken, taken + 1, __ATOMIC_RELEASE);
+	return 1;
 }
 
 /* The renderer streams each frame's vertices and indices into the next of
