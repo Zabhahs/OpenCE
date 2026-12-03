@@ -1362,10 +1362,15 @@ static const struct config_setting config_settings[] =
 		"a processor core of its own, on a device with four or more\n"
 		"(port/android/host/host_perf.c). On by default in the 32-bit app. Read\n"
 		"by the app from the file." },
+	{ "debug.mixer_lock", _config_boolean, "false", NULL, _environment_value, _platform_all,
+		"The game's sound calls take the mixer's lock and wait for it, as they\n"
+		"did before they went through a queue the mixer takes at each mix\n"
+		"(port/linux/src/dsound_sdl.c); true to compare. Read when the sound\n"
+		"starts." },
 	{ "debug.mixer_handoff", _config_boolean, "true", NULL, _environment_value, _platform_all,
-		"The sound mixer gives its lock to the game between two voices, so that\n"
-		"the game does not wait for a whole mix (port/linux/src/dsound_sdl.c);\n"
-		"false to compare." },
+		"With debug.mixer_lock, the sound mixer gives its lock to the game\n"
+		"between two voices, so that the game does not wait for a whole mix\n"
+		"(port/linux/src/dsound_sdl.c); false to compare." },
 	{ "debug.save_folder", _config_string, "\"save\"", NULL, _environment_value, _platform_android,
 		"The folder of the saved games, in the data folder: another name (letters,\n"
 		"digits, _) for a test run that must leave the player's saves alone. Read\n"

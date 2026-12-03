@@ -164,7 +164,7 @@ jobs:
       - name: Install the tests' needs
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q python3-pytest gcc-multilib
+          sudo apt-get install -y -q python3-pytest gcc-multilib python3-numpy python3-scipy python3-pil
           clang --version
 
       # the mixer's vector paths against its scalar ones, bit for bit (the
@@ -172,6 +172,16 @@ jobs:
       - name: Test the mixer's vector paths
         run: python3 tools/test_audio_vector.py
 
+      # the sound calls' queue against the calls under the mixer's lock: the
+      # same samples, no call that waits, and two threads under the sanitizers
+      - name: Test the sound calls' queue
+        run: python3 tools/test_audio_queue.py
+
       - name: Test the Android host and renderer
         run: |
           python3 -m pytest -q tools/test_android_asm_convert.py tools/test_android_mirror_uploads.py             tools/test_android_frame_fences.py tools/test_android_static_geometry.py tools/test_android_render_policy.py             tools/test_android_ce_texture_cache.py tools/test_host_watch_hash.py
+
+      # upstream's tests of the engine's functions and of the sound code this
+      # branch changes (tools/harness)
+      - name: Test the engine harness and the sound code
+        run: python3 -m pytest -q tools/harness tools/test_loading_chant.py
