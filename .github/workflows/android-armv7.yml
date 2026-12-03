@@ -206,7 +206,7 @@ jobs:
 
       - name: Test the Android host and renderer
         run: |
-          python3 -m pytest -q tools/test_android_asm_convert.py tools/test_android_mirror_uploads.py             tools/test_android_frame_fences.py tools/test_android_static_geometry.py tools/test_android_render_policy.py             tools/test_android_ce_texture_cache.py tools/test_host_watch_hash.py
+          python3 -m pytest -q tools/test_android_asm_convert.py tools/test_android_mirror_uploads.py             tools/test_android_frame_fences.py tools/test_android_static_geometry.py tools/test_android_render_policy.py             tools/test_android_ce_texture_cache.py tools/test_host_watch_hash.py tools/test_android_gl_texels.py
 
       # upstream's tests of the engine's functions and of the sound code this
       # branch changes (tools/harness). Nine of them fail on this runner at

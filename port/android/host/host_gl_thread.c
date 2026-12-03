@@ -16,8 +16,13 @@ and runs while the game's thread goes on with the frame.
 - A call that passes data the host knows the size of (uniforms, the frame's
   vertices and indices, lists of names) is queued with a copy of the data,
   so the guest may change its memory straight after, as it does.
+- A texture's texels are queued with a copy too, where the host knows
+  their size (the compressed formats, which say it, and the texel formats
+  the renderer uploads): a texture the game brings in while it plays is a
+  call for every one of its levels, and each was a wait. Its name comes
+  from names made ahead (host_gl_threaded_glGenTextures).
 - Any other call (one that returns something, reads something back, or
-  uploads a texture from the guest's memory) is made by the thread while
+  passes memory of a size the host does not know) is made by the thread while
   the caller waits for it: it sees the guest's memory as it is at the call,
   as without the thread. The caller waits for everything queued before the
   call as well, so a frame in play must have none: the renderer's one read
@@ -85,6 +90,11 @@ enum
 	_operation_delete,
 	_operation_tex_image2d,
 	_operation_tex_image3d,
+	_operation_texels_image2d,
+	_operation_texels_image3d,
+	_operation_texels_sub_image2d,
+	_operation_compressed_image2d,
+	_operation_compressed_image3d,
 	NUMBER_OF_OWN_OPERATIONS
 };
 
@@ -647,8 +657,90 @@ void GL_APIENTRY host_gl_threaded_glDeleteRenderbuffers(GLsizei count, const GLu
 	queue_delete(_delete_renderbuffers, count, names);
 }
 
-/* a texture's storage without texels is queued; with texels, read from the
-guest's memory, the call is waited for */
+/* ---------- textures' texels
+
+A texture's storage without texels is queued as it is. With texels the host
+takes a copy, as of a buffer's data, when it knows how many bytes they are:
+into the queue up to TEXELS_QUEUE_BYTES, and above that into a block of its
+own that the thread frees after the call (a level of 512 x 512 texels of 4
+bytes is a megabyte, an eighth of the queue on a 32-bit device). The blocks
+queued and not yet freed are at most TEXELS_HELD_BYTES together: past that,
+or without the memory, the call is waited for as before, which also empties
+the queue. A call waited for sees the guest's memory as it is at the call;
+a call with a copy has it from the call too, so the guest may free or
+change its memory straight after either. */
+
+#define TEXELS_QUEUE_BYTES (256 * 1024)
+#define TEXELS_HELD_BYTES (8 * 1024 * 1024)
+
+static volatile uint32_t texels_held;
+
+/* The bytes of this many texels as the driver reads them, or 0 if the host
+does not say: only texels whose rows need no padding under any unpack
+alignment the renderer sets (1 or 4; it sets no row length nor skips), which
+are all the formats it uploads while the game plays. */
+static size_t texels_size(GLenum format, GLenum type, GLsizei width, GLsizei height, GLsizei depth)
+{
+	uint64_t size;
+
+	if (width <= 0 || height <= 0 || depth <= 0)
+		return 0;
+	if (type == GL_UNSIGNED_BYTE && (format == GL_RGBA || format == GL_BGRA_EXT))
+		size = 4;
+	else if (type == GL_HALF_FLOAT && format == GL_RGBA)
+		size = 8;
+	else
+		return 0;
+	size *= (uint64_t)width * (uint64_t)height;
+	if (size > TEXELS_HELD_BYTES)
+		return 0;
+	size *= (uint64_t)depth;
+	return size > TEXELS_HELD_BYTES ? 0 : (size_t)size;
+}
+
+/* Room for a call of this many arguments with a copy of its texels. The
+last two arguments are the copy's: the size of the host's block and its
+address, or NULL for texels that follow the arguments in the queue. NULL if
+the call is to be waited for instead. */
+static union host_gl_slot *reserve_texels(unsigned int operation, unsigned int slots, const void *texels, size_t size)
+{
+	union host_gl_slot *call;
+	void *block;
+
+	if (size <= TEXELS_QUEUE_BYTES)
+	{
+		call = host_gl_queue_reserve_bytes(operation, slots, texels, size);
+		call[slots - 2].i = 0;
+		call[slots - 1].p = NULL;
+		return call;
+	}
+	if (size > TEXELS_HELD_BYTES || __atomic_load_n(&texels_held, __ATOMIC_ACQUIRE) > TEXELS_HELD_BYTES - size)
+		return NULL;
+	block = malloc(size);
+	if (!block)
+		return NULL;
+	memcpy(block, texels, size);
+	__atomic_fetch_add(&texels_held, (uint32_t)size, __ATOMIC_SEQ_CST);
+	call = host_gl_queue_reserve(operation, slots);
+	call[slots - 2].i = (intptr_t)size;
+	call[slots - 1].p = block;
+	return call;
+}
+
+static const void *texels_of(const union host_gl_slot *a, unsigned int slots)
+{
+	return a[slots - 1].p ? a[slots - 1].p : (const void *)(a + slots);
+}
+
+static void texels_done(const union host_gl_slot *a, unsigned int slots)
+{
+	if (a[slots - 1].p)
+	{
+		free((void *)a[slots - 1].p);
+		__atomic_fetch_sub(&texels_held, (uint32_t)a[slots - 2].i, __ATOMIC_SEQ_CST);
+	}
+}
+
 struct image_call
 {
 	GLenum target;
@@ -689,8 +781,23 @@ void GL_APIENTRY host_gl_threaded_glTexImage2D(GLenum target, GLint level, GLint
 	if (pixels)
 	{
 		struct image_call call = { target, level, internal_format, width, height, 0, border, format, type, pixels };
+		size_t size = texels_size(format, type, width, height, 1);
 
-		host_gl_thread_call(call_tex_image2d, &call);
+		slots = size ? reserve_texels(_operation_texels_image2d, 10, pixels, size) : NULL;
+		if (!slots)
+		{
+			host_gl_thread_call(call_tex_image2d, &call);
+			return;
+		}
+		slots[0].i = (intptr_t)target;
+		slots[1].i = level;
+		slots[2].i = internal_format;
+		slots[3].i = width;
+		slots[4].i = height;
+		slots[5].i = border;
+		slots[6].i = (intptr_t)format;
+		slots[7].i = (intptr_t)type;
+		host_gl_queue_commit();
 		return;
 	}
 	slots = host_gl_queue_reserve(_operation_tex_image2d, 8);
@@ -719,8 +826,24 @@ void GL_APIENTRY host_gl_threaded_glTexImage3D(GLenum target, GLint level, GLint
 	if (pixels)
 	{
 		struct image_call call = { target, level, internal_format, width, height, depth, border, format, type, pixels };
+		size_t size = texels_size(format, type, width, height, depth);
 
-		host_gl_thread_call(call_tex_image3d, &call);
+		slots = size ? reserve_texels(_operation_texels_image3d, 11, pixels, size) : NULL;
+		if (!slots)
+		{
+			host_gl_thread_call(call_tex_image3d, &call);
+			return;
+		}
+		slots[0].i = (intptr_t)target;
+		slots[1].i = level;
+		slots[2].i = internal_format;
+		slots[3].i = width;
+		slots[4].i = height;
+		slots[5].i = depth;
+		slots[6].i = border;
+		slots[7].i = (intptr_t)format;
+		slots[8].i = (intptr_t)type;
+		host_gl_queue_commit();
 		return;
 	}
 	slots = host_gl_queue_reserve(_operation_tex_image3d, 9);
@@ -736,8 +859,193 @@ void GL_APIENTRY host_gl_threaded_glTexImage3D(GLenum target, GLint level, GLint
 	host_gl_queue_commit();
 }
 
+static void run_texels_image2d(const union host_gl_slot *a)
+{
+	glTexImage2D((GLenum)a[0].i, (GLint)a[1].i, (GLint)a[2].i, (GLsizei)a[3].i, (GLsizei)a[4].i, (GLint)a[5].i,
+		(GLenum)a[6].i, (GLenum)a[7].i, texels_of(a, 10));
+	texels_done(a, 10);
+}
+
+static void run_texels_image3d(const union host_gl_slot *a)
+{
+	glTexImage3D((GLenum)a[0].i, (GLint)a[1].i, (GLint)a[2].i, (GLsizei)a[3].i, (GLsizei)a[4].i, (GLsizei)a[5].i,
+		(GLint)a[6].i, (GLenum)a[7].i, (GLenum)a[8].i, texels_of(a, 11));
+	texels_done(a, 11);
+}
+
+struct sub_image_call
+{
+	GLenum target;
+	GLint level, x, y;
+	GLsizei width, height;
+	GLenum format, type;
+	const void *pixels;
+};
+
+static void call_tex_sub_image2d(void *context)
+{
+	struct sub_image_call *call = context;
+
+	glTexSubImage2D(call->target, call->level, call->x, call->y, call->width, call->height, call->format, call->type,
+		call->pixels);
+}
+
+static void run_texels_sub_image2d(const union host_gl_slot *a)
+{
+	glTexSubImage2D((GLenum)a[0].i, (GLint)a[1].i, (GLint)a[2].i, (GLint)a[3].i, (GLsizei)a[4].i, (GLsizei)a[5].i,
+		(GLenum)a[6].i, (GLenum)a[7].i, texels_of(a, 10));
+	texels_done(a, 10);
+}
+
+/* (the text's rows that changed, and the like) */
+void GL_APIENTRY host_gl_threaded_glTexSubImage2D(GLenum target, GLint level, GLint x, GLint y, GLsizei width,
+	GLsizei height, GLenum format, GLenum type, const void *pixels)
+{
+	struct sub_image_call call = { target, level, x, y, width, height, format, type, pixels };
+	size_t size = pixels ? texels_size(format, type, width, height, 1) : 0;
+	union host_gl_slot *slots = size ? reserve_texels(_operation_texels_sub_image2d, 10, pixels, size) : NULL;
+
+	if (!slots)
+	{
+		host_gl_thread_call(call_tex_sub_image2d, &call);
+		return;
+	}
+	slots[0].i = (intptr_t)target;
+	slots[1].i = level;
+	slots[2].i = x;
+	slots[3].i = y;
+	slots[4].i = width;
+	slots[5].i = height;
+	slots[6].i = (intptr_t)format;
+	slots[7].i = (intptr_t)type;
+	host_gl_queue_commit();
+}
+
+/* compressed texels, whose size the call says */
+struct compressed_call
+{
+	GLenum target;
+	GLint level;
+	GLenum internal_format;
+	GLsizei width, height, depth;
+	GLint border;
+	GLsizei size;
+	const void *data;
+};
+
+static void call_compressed_image2d(void *context)
+{
+	struct compressed_call *call = context;
+
+	glCompressedTexImage2D(call->target, call->level, call->internal_format, call->width, call->height, call->border,
+		call->size, call->data);
+}
+
+static void call_compressed_image3d(void *context)
+{
+	struct compressed_call *call = context;
+
+	glCompressedTexImage3D(call->target, call->level, call->internal_format, call->width, call->height, call->depth,
+		call->border, call->size, call->data);
+}
+
+static void run_compressed_image2d(const union host_gl_slot *a)
+{
+	glCompressedTexImage2D((GLenum)a[0].i, (GLint)a[1].i, (GLenum)a[2].i, (GLsizei)a[3].i, (GLsizei)a[4].i,
+		(GLint)a[5].i, (GLsizei)a[6].i, texels_of(a, 9));
+	texels_done(a, 9);
+}
+
+static void run_compressed_image3d(const union host_gl_slot *a)
+{
+	glCompressedTexImage3D((GLenum)a[0].i, (GLint)a[1].i, (GLenum)a[2].i, (GLsizei)a[3].i, (GLsizei)a[4].i,
+		(GLsizei)a[5].i, (GLint)a[6].i, (GLsizei)a[7].i, texels_of(a, 10));
+	texels_done(a, 10);
+}
+
+void GL_APIENTRY host_gl_threaded_glCompressedTexImage2D(GLenum target, GLint level, GLenum internal_format,
+	GLsizei width, GLsizei height, GLint border, GLsizei size, const void *data)
+{
+	struct compressed_call call = { target, level, internal_format, width, height, 0, border, size, data };
+	union host_gl_slot *slots = data && size > 0 ?
+		reserve_texels(_operation_compressed_image2d, 9, data, (size_t)size) : NULL;
+
+	if (!slots)
+	{
+		host_gl_thread_call(call_compressed_image2d, &call);
+		return;
+	}
+	slots[0].i = (intptr_t)target;
+	slots[1].i = level;
+	slots[2].i = (intptr_t)internal_format;
+	slots[3].i = width;
+	slots[4].i = height;
+	slots[5].i = border;
+	slots[6].i = size;
+	host_gl_queue_commit();
+}
+
+void GL_APIENTRY host_gl_threaded_glCompressedTexImage3D(GLenum target, GLint level, GLenum internal_format,
+	GLsizei width, GLsizei height, GLsizei depth, GLint border, GLsizei size, const void *data)
+{
+	struct compressed_call call = { target, level, internal_format, width, height, depth, border, size, data };
+	union host_gl_slot *slots = data && size > 0 ?
+		reserve_texels(_operation_compressed_image3d, 10, data, (size_t)size) : NULL;
+
+	if (!slots)
+	{
+		host_gl_thread_call(call_compressed_image3d, &call);
+		return;
+	}
+	slots[0].i = (intptr_t)target;
+	slots[1].i = level;
+	slots[2].i = (intptr_t)internal_format;
+	slots[3].i = width;
+	slots[4].i = height;
+	slots[5].i = depth;
+	slots[6].i = border;
+	slots[7].i = size;
+	host_gl_queue_commit();
+}
+
+/* Textures' names, made a number at a time: making one is a call that
+returns something, so each was a wait, at the head of every texture the game
+brings in. A name made and not yet given out is only a number the driver
+keeps aside. (One thread asks, the one that queues the calls.) */
+#define TEXTURE_NAMES 64
+
+static GLuint texture_names[TEXTURE_NAMES];
+static unsigned int texture_names_left;
+
+static void call_gen_textures(void *context)
+{
+	(void)context;
+	memset(texture_names, 0, sizeof(texture_names));
+	glGenTextures(TEXTURE_NAMES, texture_names);
+}
+
+void GL_APIENTRY host_gl_threaded_glGenTextures(GLsizei count, GLuint *names)
+{
+	GLsizei index;
+
+	for (index = 0; names && index < count; index++)
+	{
+		if (!texture_names_left)
+		{
+			host_gl_thread_call(call_gen_textures, NULL);
+			texture_names_left = TEXTURE_NAMES;
+		}
+		names[index] = texture_names[--texture_names_left];
+	}
+}
+
 static void register_own(void)
 {
+	runners[_operation_texels_image2d] = run_texels_image2d;
+	runners[_operation_texels_image3d] = run_texels_image3d;
+	runners[_operation_texels_sub_image2d] = run_texels_sub_image2d;
+	runners[_operation_compressed_image2d] = run_compressed_image2d;
+	runners[_operation_compressed_image3d] = run_compressed_image3d;
 	runners[_operation_skip] = run_skip;
 	runners[_operation_call] = run_call;
 	runners[_operation_swap] = run_swap;
