@@ -48,6 +48,10 @@ thread, but only while the game's thread is blocked in the driver showing a
 frame (an unfocused window's long swaps), and the game's thread waits for it
 to finish before going on: never at once with the game's.
 
+The game's thread does not wait for the mixer: what its calls change goes to
+the mixer through a queue, and what the mixer has played comes back through
+memory the game only reads (the queue).
+
 Without an audio device, a clock thread runs the same mixer into a scratch
 buffer, so streams still drain at their real rate.
 
@@ -185,6 +189,10 @@ struct sdl_stream
 	given back, which the cut has played already, while the game's callback
 	runs without the lock */
 	BOOL flushing;
+	/* with the queue (the queue): the packets the mixer has been sent, and
+	how many of them it has played out or dropped, which the game's thread
+	reads to complete them (voice_done_publish) */
+	unsigned int packets_taken, packets_done;
 	double current_step;
 	float current_doppler;
 	float target_left, target_right, target_room;
@@ -204,20 +212,23 @@ static struct sdl_stream *streams;
 
 /* The mixer holds mixer_lock while it mixes, which is most of the time on a
 slow processor (the HRTF and the resampler: 13 of every 21 ms on a
-Cortex-A55), and the game's thread takes the lock for every DirectSound
-call it makes: left at that, the game waits for the mix to end, every
-frame. So a thread that finds the lock taken says that it waits
-(mixer_waiting), and the mixer, between two voices, gives the lock up until
-no thread waits any more (mixer_hand_over): a wait is then one voice's mix
-long at most. What is mixed is the same; a change the game makes during a
-mix now reaches the voices not yet mixed in it, one mix sooner.
-debug.mixer_handoff (mixer_handoff, read when the sound starts) turns this
-off, to compare. */
+Cortex-A55). The game's thread does not take it while the game plays: its
+calls reach the mixer through the queue (the queue), and the mixer finds
+its lock free. A thread takes the lock against the mixer (mixer_lock_take)
+in two cases only: the last release of the DirectSound object, once, to
+leave nothing with the mixer (mixer_queue_drain), and every call of the game's
+under debug.mixer_lock, which is how the calls worked before the queue.
+Such a thread, finding the lock taken, says that it waits (mixer_waiting),
+and the mixer, between two voices, gives the lock up until no thread waits
+any more (mixer_hand_over; debug.mixer_handoff, read when the sound starts,
+turns that off): its wait is one voice's mix long at most, and is counted
+(dsound_mixer_wait_statistics), so a call that waited shows. */
 static volatile int mixer_waiting;
 static int mixer_handoff = 1;
 static unsigned long mix_pass;
-/* the waits since dsound_mixer_wait_statistics last asked (under the lock) */
-static unsigned long mixer_wait_count, mixer_wait_microseconds, mixer_wait_longest;
+/* the waits since dsound_mixer_wait_statistics last asked, which reads them
+without the lock */
+static unsigned int mixer_wait_count, mixer_wait_microseconds, mixer_wait_longest;
 
 static void mixer_lock_take(void)
 {
@@ -232,10 +243,10 @@ static void mixer_lock_take(void)
 	__atomic_fetch_sub(&mixer_waiting, 1, __ATOMIC_SEQ_CST);
 	clock_gettime(CLOCK_MONOTONIC, &end);
 	microseconds = (unsigned long)((end.tv_sec - start.tv_sec) * 1000000L + (end.tv_nsec - start.tv_nsec) / 1000);
-	mixer_wait_count++;
-	mixer_wait_microseconds += microseconds;
-	if (microseconds > mixer_wait_longest)
-		mixer_wait_longest = microseconds;
+	__atomic_fetch_add(&mixer_wait_count, 1, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&mixer_wait_microseconds, (unsigned int)microseconds, __ATOMIC_RELAXED);
+	if (microseconds > __atomic_load_n(&mixer_wait_longest, __ATOMIC_RELAXED))
+		__atomic_store_n(&mixer_wait_longest, (unsigned int)microseconds, __ATOMIC_RELAXED);
 }
 
 /* (the mixer's, with the lock: whether it gave the lock to another thread) */
@@ -253,7 +264,7 @@ static BOOL mixer_hand_over(void)
 }
 
 /* the listener, in DirectSound's left-handed +y up space */
-static struct
+static struct listener_state
 {
 	float position[3];
 	float front[3];
@@ -274,7 +285,9 @@ static struct
 static float master_volume = 1.0f;
 
 /* Buffers own decoded samples independently of the game's loading memory.
-All mutable buffer state and the list are protected by mixer_lock. */
+All mutable buffer state and the list are the mixer's (under mixer_lock):
+the game's changes come through the queue (mixer_queue_apply), or are made
+under the lock with debug.mixer_lock. */
 struct sdl_buffer
 {
 	struct sdl_buffer *next;
@@ -2112,6 +2125,811 @@ static void mix_buffers(float *output, unsigned long frames)
 	}
 }
 
+/* ---------- the queue
+
+The game's thread does not wait for the mixer. The mixer holds mixer_lock
+for the length of a mix, most of the time on a slow processor, and the game
+makes hundreds of DirectSound calls a frame: with a lock between the two,
+however briefly a call holds it, the game waits whenever a call meets a mix,
+every frame. So the game's calls take no lock, and none of them waits for a
+mix to end or asks how far one has got. Each side keeps its own state, and
+what one has for the other is in memory that one of them writes and the
+other only reads:
+	- the game keeps what it wants of each voice, of the listener and of
+	  the settings (queued_stream's wanted, mixer_wanted), and its own count
+	  of the packets each stream holds. GetStatus, Process, Flush and the
+	  voice status answer from that count, never from the mixer's;
+	- what the mixer must do goes into a ring of commands that the game
+	  writes and the mixer reads (mixer_queue.commands), in the order of
+	  the calls. The mixer takes them when a mix starts (mixer_queue_take):
+	  a mix hears every call published before it started, and none made
+	  while it ran;
+	- what the mixer has played comes back as a count in each voice
+	  (packets_done). DirectSoundDoWork reads it and completes the packets
+	  on the game's thread, the streams in the order they always were;
+	- the memory the mixer was given (a packet's samples, a released
+	  stream or buffer) it hands back through a second ring once it holds
+	  it no longer (mixer_queue.blocks), and the game frees it: nothing is
+	  freed that the mixer may still read, and the mixer neither allocates
+	  nor frees.
+Each ring has one writer and one reader. An index is written by its one
+writer after the slots it covers (__ATOMIC_RELEASE) and read by the other
+side before them (__ATOMIC_ACQUIRE); neither side retries or waits for the
+other. The game's side is one thread at a time: the game's, or
+sdl_platform.c's swap sound thread while the game's is blocked and waits
+for it.
+
+A voice's parameters, the listener and the settings go to the mixer when
+the game commits them (IDirectSound_CommitDeferredSettings, which the game
+calls before it starts a sound and when a frame ends, and DirectSoundDoWork)
+and before anything of that voice's that plays by them (its packets, its
+cut): a mix hears a frame's changes whole. A packet, a flush, a stream or a
+buffer made or released, and a change to a buffer are published by the call
+itself.
+
+What the mixer does with a command is what the call did under the lock, so
+the same calls published before the same mixes give the same samples
+(tools/test_audio_queue.py: bit for bit). What differs is when: a call made
+while a mix runs is heard from the next mix on, where under the lock it
+waited for the voice being mixed and the rest of that mix heard it. And a
+voice the game cuts off is cut by the mixer when it takes the flush
+(voice_cut), no longer on the game's thread.
+
+A ring with no room loses nothing. What a command would have said stays
+with the game (a flag, a count or the value itself), and the next call or
+commit that finds room sends it, in the order the mixer needs it
+(queued_stream_emit, mixer_queue.deferred counts it); what was held back
+may then go as one command where the calls were several. Until then the
+mixer plays on with what it has. That takes a mixer that has not run for
+MIXER_QUEUE_COMMANDS commands: one that is not running at all (a browser's
+before the page is clicked) leaves the game running, and takes everything
+when it starts.
+
+debug.mixer_lock (mixer_queued, read when the sound starts) has every call
+take the lock instead, as before the queue: the reference the test compares
+the queue with, and a way to tell a fault of the queue's from one of the
+mixer's. The choice is made before the first stream or buffer exists, and a
+queued stream has an interface of its own (queued_stream_vtable). */
+
+/* (powers of two: the indices count on, and wrap with unsigned int) */
+#define MIXER_QUEUE_COMMANDS 1024
+#define MIXER_RELEASE_BLOCKS 4096
+
+/* !debug.mixer_lock, from when the sound starts (audio_start) */
+static BOOL mixer_queued = FALSE;
+
+/* what the game sets of a voice: sdl_stream's members of these names */
+struct voice_parameters
+{
+	DWORD frequency;
+	BOOL paused;
+	float volume;
+	float mix_left, mix_right;
+	BOOL stereo_positioned;
+	float stereo_pan;
+	float stereo_distance;
+	float stereo_distance_fade;
+	float stereo_approach;
+	float surround_bins[2][MAXIMUM_OUTPUT_CHANNELS];
+	DWORD mode;
+	float position[3];
+	float minimum_distance, maximum_distance;
+	LONG direct, direct_hf;
+	LONG room, room_hf;
+	float room_rolloff_factor;
+	float velocity[3];
+};
+
+/* (either way: a voice's from the game's, the game's from a new voice's) */
+#define VOICE_PARAMETERS_COPY(to, from) \
+	do \
+	{ \
+		(to)->frequency = (from)->frequency; \
+		(to)->paused = (from)->paused; \
+		(to)->volume = (from)->volume; \
+		(to)->mix_left = (from)->mix_left; \
+		(to)->mix_right = (from)->mix_right; \
+		(to)->stereo_positioned = (from)->stereo_positioned; \
+		(to)->stereo_pan = (from)->stereo_pan; \
+		(to)->stereo_distance = (from)->stereo_distance; \
+		(to)->stereo_distance_fade = (from)->stereo_distance_fade; \
+		(to)->stereo_approach = (from)->stereo_approach; \
+		memcpy((to)->surround_bins, (from)->surround_bins, sizeof((to)->surround_bins)); \
+		(to)->mode = (from)->mode; \
+		memcpy((to)->position, (from)->position, sizeof((to)->position)); \
+		(to)->minimum_distance = (from)->minimum_distance; \
+		(to)->maximum_distance = (from)->maximum_distance; \
+		(to)->direct = (from)->direct; \
+		(to)->direct_hf = (from)->direct_hf; \
+		(to)->room = (from)->room; \
+		(to)->room_hf = (from)->room_hf; \
+		(to)->room_rolloff_factor = (from)->room_rolloff_factor; \
+		memcpy((to)->velocity, (from)->velocity, sizeof((to)->velocity)); \
+	} while (0)
+
+/* the settings the mixer plays by, which the game's thread reads from the
+file (DirectSoundDoWork) */
+struct mixer_settings
+{
+	float master_volume;
+	BOOL reverb_enabled, stereo_doppler_enabled, hrtf_enabled;
+	int resampler_mode;
+};
+
+/* what a command changes of a buffer: each what its call did under the
+lock, and taken in this order where one command has several
+(mixer_queue_apply). Play is two of them, whether it loops and that it
+plays: a Stop or new data that overtakes a Play held back leaves the first */
+enum
+{
+	BUFFER_CHANGE_DATA = 1 << 0,     /* SetBufferData */
+	BUFFER_CHANGE_LOOP = 1 << 1,     /* SetLoopRegion */
+	BUFFER_CHANGE_POSITION = 1 << 2, /* SetCurrentPosition */
+	BUFFER_CHANGE_STOP = 1 << 3,
+	BUFFER_CHANGE_LOOPING = 1 << 4,
+	BUFFER_CHANGE_PLAY = 1 << 5,
+	BUFFER_CHANGE_RATE = 1 << 6,     /* SetPitch */
+	BUFFER_CHANGE_VOLUME = 1 << 7
+};
+
+struct buffer_change
+{
+	unsigned long flags;
+	short *samples;
+	unsigned long frames;
+	unsigned long loop_start, loop_end;
+	unsigned long position;
+	BOOL looping;
+	double rate;
+	float volume;
+};
+
+enum
+{
+	MIXER_COMMAND_SETTINGS,
+	MIXER_COMMAND_LISTENER,
+	MIXER_COMMAND_ENVIRONMENT,
+	MIXER_COMMAND_STREAM_ADD,
+	MIXER_COMMAND_STREAM_PARAMETERS,
+	MIXER_COMMAND_STREAM_PACKET,
+	/* the packets the game has completed leave the voice: count of them */
+	MIXER_COMMAND_STREAM_COMPLETE,
+	MIXER_COMMAND_STREAM_FLUSH,
+	MIXER_COMMAND_STREAM_REMOVE,
+	MIXER_COMMAND_BUFFER_ADD,
+	MIXER_COMMAND_BUFFER_CHANGE,
+	MIXER_COMMAND_BUFFER_REMOVE
+};
+
+struct mixer_command
+{
+	unsigned long type;
+	/* the struct sdl_stream or the struct sdl_buffer it is for */
+	void *object;
+	union
+	{
+		struct mixer_settings settings;
+		struct listener_state listener;
+		struct
+		{
+			DSI3DL2LISTENER properties;
+			unsigned long serial;
+		} environment;
+		struct voice_parameters parameters;
+		struct
+		{
+			short *samples;
+			unsigned long frames;
+		} packet;
+		unsigned long count;
+		struct buffer_change change;
+	} data;
+};
+
+static struct
+{
+	struct mixer_command commands[MIXER_QUEUE_COMMANDS];
+	/* the game's: the commands it has written, and how many of them the
+	mixer may take (mixer_queue_publish) */
+	unsigned int written, published;
+	/* the mixer's: the commands it has taken */
+	unsigned int taken;
+	void *blocks[MIXER_RELEASE_BLOCKS];
+	/* the mixer's: the blocks it has handed back; the game's: how many of
+	them it has freed */
+	unsigned int released, freed;
+	/* the game's: the blocks the mixer has yet to hand back or the game to
+	free. The game sends nothing more that comes back as a block once they
+	are MIXER_RELEASE_BLOCKS, so the ring of blocks always has room */
+	unsigned long owed;
+	/* the game's: how often something found no room and was held back */
+	unsigned long deferred;
+	/* the mixer's: what cannot happen and did (mixer_queue_apply) */
+	unsigned int faults;
+} mixer_queue;
+
+/* the game's own record of a packet a stream holds */
+struct queued_packet
+{
+	XMEDIAPACKET packet;
+	/* the game's to free until the packet is sent, then the mixer's */
+	short *samples;
+	unsigned long frames;
+	/* sent to the mixer, as the stream's packet of this number: played out
+	once the voice's packets_done is past it */
+	BOOL sent;
+	unsigned int number;
+};
+
+/* a stream with the queue: the mixer's voice, and the game's side of it,
+which the mixer never reads. Of the voice the game writes nothing once the
+mixer has it but reference_count, and reads only what does not change
+(its format, callback and context) and packets_done */
+struct queued_stream
+{
+	/* must be first: the interface is its first member */
+	struct sdl_stream voice;
+	struct queued_stream *next;
+	/* what the game last set, and what the mixer was last sent */
+	struct voice_parameters wanted, given;
+	BOOL wanted_changed;
+	/* the packets not yet completed, oldest first: sent ones, then unsent */
+	struct queued_packet packets[MAXIMUM_STREAM_PACKETS];
+	unsigned long packet_head;
+	unsigned long packet_count;
+	unsigned long unsent;
+	unsigned int packets_sent;
+	/* what the mixer has yet to be told (queued_stream_emit): that the
+	stream exists, how many packets the game completed, that it was
+	flushed, that it was released */
+	BOOL add_pending;
+	unsigned long completes_pending;
+	BOOL flush_pending;
+	BOOL remove_pending;
+	/* being flushed (queued_stream_flush): the game's callbacks run */
+	BOOL flushing;
+};
+
+/* a buffer with the queue, likewise. frames, the loop and looping are the
+mixer's buffer's, as the game's calls leave them: what the calls check and
+work out positions with */
+struct queued_buffer
+{
+	struct sdl_buffer voice;
+	struct queued_buffer *next;
+	unsigned long frames, loop_start, loop_end;
+	BOOL looping;
+	/* the changes the mixer has yet to be sent (flags), and their values */
+	struct buffer_change wanted;
+	BOOL add_pending;
+	BOOL remove_pending;
+};
+
+/* the game's side: its streams, newest first (as the mixer's list is), its
+buffers, and the listener, the environment and the settings as the game last
+set them, with what of them the mixer has yet to be sent */
+static struct queued_stream *queued_streams;
+static struct queued_buffer *queued_buffers;
+static struct
+{
+	struct mixer_settings settings;
+	struct listener_state listener, listener_given;
+	DSI3DL2LISTENER environment;
+	unsigned long environment_serial;
+	BOOL settings_changed, listener_changed, environment_changed;
+} mixer_wanted;
+/* the game's callbacks are running (DirectSoundDoWork's, a flush's): a
+stream one of them releases stays in the list until they are over */
+static unsigned long queue_completing;
+
+/* (the game's) the next command, to fill in, or NULL with the ring full;
+the mixer sees it once it is published */
+static struct mixer_command *mixer_queue_command(unsigned long type, void *object)
+{
+	struct mixer_command *command;
+
+	if (mixer_queue.written - __atomic_load_n(&mixer_queue.taken, __ATOMIC_ACQUIRE) >= MIXER_QUEUE_COMMANDS)
+	{
+		mixer_queue.deferred++;
+		return NULL;
+	}
+	command = &mixer_queue.commands[mixer_queue.written % MIXER_QUEUE_COMMANDS];
+	mixer_queue.written++;
+	command->type = type;
+	command->object = object;
+	return command;
+}
+
+/* (the game's) the commands written so far are the mixer's to take */
+static void mixer_queue_publish(void)
+{
+	if (mixer_queue.published != mixer_queue.written)
+		__atomic_store_n(&mixer_queue.published, mixer_queue.written, __ATOMIC_RELEASE);
+}
+
+/* (the game's) frees the blocks the mixer has handed back */
+static void mixer_queue_collect(void)
+{
+	unsigned int released = __atomic_load_n(&mixer_queue.released, __ATOMIC_ACQUIRE);
+	unsigned int freed = mixer_queue.freed;
+
+	if (freed == released)
+		return;
+	while (freed != released)
+	{
+		free(mixer_queue.blocks[freed % MIXER_RELEASE_BLOCKS]);
+		freed++;
+		mixer_queue.owed--;
+	}
+	__atomic_store_n(&mixer_queue.freed, freed, __ATOMIC_RELEASE);
+}
+
+/* (the mixer's) a block it no longer holds, for the game to free; NULL
+counts, for a packet with no samples */
+static void mixer_queue_release(void *block)
+{
+	if (mixer_queue.released - __atomic_load_n(&mixer_queue.freed, __ATOMIC_ACQUIRE) >= MIXER_RELEASE_BLOCKS)
+	{
+		/* (never, by mixer_queue.owed; the block is not freed) */
+		__atomic_fetch_add(&mixer_queue.faults, 1, __ATOMIC_RELAXED);
+		return;
+	}
+	mixer_queue.blocks[mixer_queue.released % MIXER_RELEASE_BLOCKS] = block;
+	__atomic_store_n(&mixer_queue.released, mixer_queue.released + 1, __ATOMIC_RELEASE);
+}
+
+/* (the mixer's) the voice's oldest packet leaves it, as a completed packet
+did under the lock (stream_complete_head) */
+static void voice_packet_drop(struct sdl_stream *stream)
+{
+	struct voice_packet *entry = &stream->packets[stream->packet_head];
+
+	if (!entry->finished)
+		stream->cursor = 0;
+	mixer_queue_release(entry->samples);
+	entry->samples = NULL;
+	entry->finished = FALSE;
+	stream->packet_head = (stream->packet_head + 1) % MAXIMUM_STREAM_PACKETS;
+	stream->packet_count--;
+}
+
+/* (the mixer's) says how many of the packets the voice was sent are played
+out or dropped: all but the ones it still holds unfinished. The packets
+finish in the order they came, so the game's packet of number n is done once
+this is past n */
+static void voice_done_publish(struct sdl_stream *stream)
+{
+	unsigned long finished = 0;
+	unsigned int done;
+
+	while (finished < stream->packet_count &&
+		stream->packets[(stream->packet_head + finished) % MAXIMUM_STREAM_PACKETS].finished)
+		finished++;
+	done = stream->packets_taken - (unsigned int)(stream->packet_count - finished);
+	if (done != stream->packets_done)
+		__atomic_store_n(&stream->packets_done, done, __ATOMIC_RELEASE);
+}
+
+/* (the mixer's, with the lock) does what a command's call did under the
+lock */
+static void mixer_queue_apply(const struct mixer_command *command)
+{
+	struct sdl_stream *stream = (struct sdl_stream *)command->object, **link;
+	struct sdl_buffer *buffer = (struct sdl_buffer *)command->object, **buffer_link;
+	const struct buffer_change *change = &command->data.change;
+	struct voice_packet *entry;
+	unsigned long count;
+
+	switch (command->type)
+	{
+	case MIXER_COMMAND_SETTINGS:
+		master_volume = command->data.settings.master_volume;
+		reverb_enabled = command->data.settings.reverb_enabled;
+		stereo_doppler_enabled = command->data.settings.stereo_doppler_enabled;
+		hrtf_enabled = command->data.settings.hrtf_enabled;
+		resampler_mode = (enum resampler_mode)command->data.settings.resampler_mode;
+		break;
+	case MIXER_COMMAND_LISTENER:
+		listener = command->data.listener;
+		break;
+	case MIXER_COMMAND_ENVIRONMENT:
+		environment = command->data.environment.properties;
+		environment_serial = command->data.environment.serial;
+		break;
+	case MIXER_COMMAND_STREAM_ADD:
+		stream->next = streams;
+		streams = stream;
+		break;
+	case MIXER_COMMAND_STREAM_PARAMETERS:
+		VOICE_PARAMETERS_COPY(stream, &command->data.parameters);
+		break;
+	case MIXER_COMMAND_STREAM_PACKET:
+		stream->packets_taken++;
+		if (stream->packet_count == MAXIMUM_STREAM_PACKETS)
+		{
+			/* (never: the game holds no more than these itself) */
+			__atomic_fetch_add(&mixer_queue.faults, 1, __ATOMIC_RELAXED);
+			mixer_queue_release(command->data.packet.samples);
+			break;
+		}
+		entry = &stream->packets[(stream->packet_head + stream->packet_count) % MAXIMUM_STREAM_PACKETS];
+		entry->samples = command->data.packet.samples;
+		entry->frames = command->data.packet.frames;
+		entry->finished = FALSE;
+		if (!stream->packet_count)
+		{
+			/* a stream that ran dry starts over (stream_process) */
+			stream->cursor = 0;
+			resampler_reset(stream);
+			stream->gains_valid = FALSE;
+		}
+		stream->packet_count++;
+		break;
+	case MIXER_COMMAND_STREAM_COMPLETE:
+		for (count = command->data.count; count && stream->packet_count; count--)
+			voice_packet_drop(stream);
+		if (count)
+			__atomic_fetch_add(&mixer_queue.faults, 1, __ATOMIC_RELAXED);
+		break;
+	case MIXER_COMMAND_STREAM_FLUSH:
+		/* (stream_flush; the game's side says that the voice is no longer
+		positioned, with its parameters: queued_stream_flush) */
+		voice_cut(stream);
+		while (stream->packet_count)
+			voice_packet_drop(stream);
+		stream->cursor = 0;
+		resampler_reset(stream);
+		break;
+	case MIXER_COMMAND_STREAM_REMOVE:
+		for (link = &streams; *link; link = &(*link)->next)
+		{
+			if (*link == stream)
+			{
+				*link = stream->next;
+				break;
+			}
+		}
+		while (stream->packet_count)
+			voice_packet_drop(stream);
+		mixer_queue_release(stream);
+		break;
+	case MIXER_COMMAND_BUFFER_ADD:
+		buffer->next = buffers;
+		buffers = buffer;
+		break;
+	case MIXER_COMMAND_BUFFER_CHANGE:
+		if (change->flags & BUFFER_CHANGE_DATA)
+		{
+			mixer_queue_release(buffer->samples);
+			buffer->samples = change->samples;
+			buffer->frames = buffer->loop_end = change->frames;
+			buffer->loop_start = 0;
+			buffer->position = 0;
+			buffer->playing = FALSE;
+			buffer->current_volume = 0;
+		}
+		if (change->flags & BUFFER_CHANGE_LOOP)
+		{
+			buffer->loop_start = change->loop_start;
+			buffer->loop_end = change->loop_end;
+			if (buffer->looping && buffer->position >= buffer->loop_end)
+				buffer->position = buffer->loop_start;
+		}
+		if (change->flags & BUFFER_CHANGE_POSITION)
+			buffer->position = change->position;
+		if (change->flags & BUFFER_CHANGE_STOP)
+		{
+			buffer->playing = FALSE;
+			buffer->current_volume = 0;
+		}
+		if (change->flags & BUFFER_CHANGE_LOOPING)
+		{
+			buffer->looping = change->looping;
+			if (buffer->looping && buffer->position >= buffer->loop_end)
+				buffer->position = buffer->loop_start;
+		}
+		if (change->flags & BUFFER_CHANGE_PLAY)
+			buffer->playing = buffer->frames != 0;
+		if (change->flags & BUFFER_CHANGE_RATE)
+			buffer->rate = change->rate;
+		if (change->flags & BUFFER_CHANGE_VOLUME)
+			buffer->volume = change->volume;
+		break;
+	case MIXER_COMMAND_BUFFER_REMOVE:
+		for (buffer_link = &buffers; *buffer_link && *buffer_link != buffer; buffer_link = &(*buffer_link)->next)
+			;
+		if (*buffer_link)
+			*buffer_link = buffer->next;
+		mixer_queue_release(buffer->samples);
+		mixer_queue_release(buffer);
+		break;
+	default:
+		__atomic_fetch_add(&mixer_queue.faults, 1, __ATOMIC_RELAXED);
+		break;
+	}
+}
+
+/* (the mixer's, with the lock, as a mix starts) what the game has published */
+static void mixer_queue_take(void)
+{
+	unsigned int published = __atomic_load_n(&mixer_queue.published, __ATOMIC_ACQUIRE);
+	unsigned int taken = mixer_queue.taken;
+
+	if (taken == published)
+		return;
+	while (taken != published)
+	{
+		mixer_queue_apply(&mixer_queue.commands[taken % MIXER_QUEUE_COMMANDS]);
+		taken++;
+	}
+	/* (the game may write over them from here) */
+	__atomic_store_n(&mixer_queue.taken, taken, __ATOMIC_RELEASE);
+}
+
+/* (the game's) the settings, the listener and the environment to the mixer,
+those that changed; what finds no room stays changed */
+static void mixer_wanted_emit(void)
+{
+	struct mixer_command *command;
+
+	if (mixer_wanted.settings_changed)
+	{
+		command = mixer_queue_command(MIXER_COMMAND_SETTINGS, NULL);
+		if (command)
+		{
+			command->data.settings = mixer_wanted.settings;
+			mixer_wanted.settings_changed = FALSE;
+		}
+	}
+	if (mixer_wanted.listener_changed)
+	{
+		/* (the game sets the listener every frame, moved or not) */
+		if (!memcmp(&mixer_wanted.listener, &mixer_wanted.listener_given, sizeof(mixer_wanted.listener)))
+		{
+			mixer_wanted.listener_changed = FALSE;
+		}
+		else
+		{
+			command = mixer_queue_command(MIXER_COMMAND_LISTENER, NULL);
+			if (command)
+			{
+				command->data.listener = mixer_wanted.listener;
+				mixer_wanted.listener_given = mixer_wanted.listener;
+				mixer_wanted.listener_changed = FALSE;
+			}
+		}
+	}
+	if (mixer_wanted.environment_changed)
+	{
+		command = mixer_queue_command(MIXER_COMMAND_ENVIRONMENT, NULL);
+		if (command)
+		{
+			command->data.environment.properties = mixer_wanted.environment;
+			command->data.environment.serial = mixer_wanted.environment_serial;
+			mixer_wanted.environment_changed = FALSE;
+		}
+	}
+}
+
+/* (the game's) a stream's parameters to the mixer, unless it has them (the
+game sets them every frame, changed or not); FALSE with no room */
+static BOOL queued_stream_parameters_emit(struct queued_stream *stream)
+{
+	struct mixer_command *command;
+
+	if (!stream->wanted_changed)
+		return TRUE;
+	if (memcmp(&stream->wanted, &stream->given, sizeof(stream->wanted)))
+	{
+		command = mixer_queue_command(MIXER_COMMAND_STREAM_PARAMETERS, &stream->voice);
+		if (!command)
+			return FALSE;
+		command->data.parameters = stream->wanted;
+		stream->given = stream->wanted;
+	}
+	stream->wanted_changed = FALSE;
+	return TRUE;
+}
+
+/* (the game's) what the mixer has yet to be told of a stream, in the order
+it must take it: that it exists; the packets completed, which leave the
+voice before a new one joins them; a flush, after what its cut plays by (the
+listener, the settings, the voice's parameters: voice_cut), then the packets
+not yet sent, after the same. It stops at the first thing that finds no
+room, and the next call takes it up from there; with room, each call's own
+command goes as the call is made, in the calls' order. (A released stream's
+is mixer_queue_sweep's.) */
+static void queued_stream_emit(struct queued_stream *stream)
+{
+	struct mixer_command *command;
+
+	if (stream->remove_pending)
+		return;
+	if (stream->add_pending)
+	{
+		command = mixer_queue_command(MIXER_COMMAND_STREAM_ADD, &stream->voice);
+		if (!command)
+			return;
+		stream->add_pending = FALSE;
+	}
+	if (stream->completes_pending)
+	{
+		command = mixer_queue_command(MIXER_COMMAND_STREAM_COMPLETE, &stream->voice);
+		if (!command)
+			return;
+		command->data.count = stream->completes_pending;
+		stream->completes_pending = 0;
+	}
+	if (!stream->flush_pending && (!stream->unsent || stream->flushing))
+		return;
+	mixer_wanted_emit();
+	if (!queued_stream_parameters_emit(stream))
+		return;
+	if (stream->flush_pending)
+	{
+		command = mixer_queue_command(MIXER_COMMAND_STREAM_FLUSH, &stream->voice);
+		if (!command)
+			return;
+		stream->flush_pending = FALSE;
+	}
+	/* (none while its flush runs: a packet a callback of the flush's
+	submits is flushed with the rest, as under the lock) */
+	while (stream->unsent && !stream->flushing)
+	{
+		struct queued_packet *entry = &stream->packets[
+			(stream->packet_head + stream->packet_count - stream->unsent) % MAXIMUM_STREAM_PACKETS];
+
+		if (mixer_queue.owed >= MIXER_RELEASE_BLOCKS)
+		{
+			mixer_queue.deferred++;
+			return;
+		}
+		command = mixer_queue_command(MIXER_COMMAND_STREAM_PACKET, &stream->voice);
+		if (!command)
+			return;
+		command->data.packet.samples = entry->samples;
+		command->data.packet.frames = entry->frames;
+		/* (the mixer's from here: it comes back as a block) */
+		entry->samples = NULL;
+		entry->sent = TRUE;
+		entry->number = stream->packets_sent++;
+		stream->unsent--;
+		mixer_queue.owed++;
+	}
+}
+
+/* (the game's) what the mixer has yet to be told of a buffer: that it
+exists, then its changes, as one command */
+static void queued_buffer_emit(struct queued_buffer *buffer)
+{
+	struct mixer_command *command;
+
+	if (buffer->remove_pending)
+		return;
+	if (buffer->add_pending)
+	{
+		command = mixer_queue_command(MIXER_COMMAND_BUFFER_ADD, &buffer->voice);
+		if (!command)
+			return;
+		buffer->add_pending = FALSE;
+	}
+	if (!buffer->wanted.flags)
+		return;
+	/* (new samples: the old ones come back as a block, or NULL for none) */
+	if ((buffer->wanted.flags & BUFFER_CHANGE_DATA) && mixer_queue.owed >= MIXER_RELEASE_BLOCKS)
+	{
+		mixer_queue.deferred++;
+		return;
+	}
+	command = mixer_queue_command(MIXER_COMMAND_BUFFER_CHANGE, &buffer->voice);
+	if (!command)
+		return;
+	command->data.change = buffer->wanted;
+	if (buffer->wanted.flags & BUFFER_CHANGE_DATA)
+	{
+		buffer->wanted.samples = NULL;
+		mixer_queue.owed++;
+	}
+	buffer->wanted.flags = 0;
+}
+
+/* (the game's: a commit, DirectSoundDoWork, a release) frees what the mixer
+handed back, and sends it everything that changed or was held back: the
+listener and the settings, each stream's and each buffer's, and the streams
+and buffers released, which leave the game's lists as their command goes */
+static void mixer_queue_sweep(void)
+{
+	struct queued_stream *stream, **link;
+	struct queued_buffer *buffer, **buffer_link;
+
+	mixer_queue_collect();
+	mixer_wanted_emit();
+	for (link = &queued_streams; *link; )
+	{
+		stream = *link;
+		if (!stream->remove_pending)
+		{
+			queued_stream_emit(stream);
+			if (!stream->add_pending)
+				queued_stream_parameters_emit(stream);
+		}
+		else if (!queue_completing)
+		{
+			if (stream->add_pending)
+			{
+				/* (the mixer never had it, nor a packet of its) */
+				*link = stream->next;
+				free(stream);
+				continue;
+			}
+			/* (the stream comes back as a block; its flush and the
+			packets completed need not be told: the mixer drops what the
+			voice holds) */
+			if (mixer_queue.owed >= MIXER_RELEASE_BLOCKS)
+			{
+				mixer_queue.deferred++;
+			}
+			else if (mixer_queue_command(MIXER_COMMAND_STREAM_REMOVE, &stream->voice))
+			{
+				*link = stream->next;
+				mixer_queue.owed++;
+				continue;
+			}
+		}
+		link = &stream->next;
+	}
+	for (buffer_link = &queued_buffers; *buffer_link; )
+	{
+		buffer = *buffer_link;
+		if (!buffer->remove_pending)
+		{
+			queued_buffer_emit(buffer);
+		}
+		else if (buffer->add_pending)
+		{
+			/* (the mixer never had it: IDirectSoundBuffer_Release freed
+			the samples it was to be sent) */
+			*buffer_link = buffer->next;
+			free(buffer);
+			continue;
+		}
+		else if (mixer_queue.owed + 2 > MIXER_RELEASE_BLOCKS)
+		{
+			mixer_queue.deferred++;
+		}
+		else if (mixer_queue_command(MIXER_COMMAND_BUFFER_REMOVE, &buffer->voice))
+		{
+			/* (its samples, or NULL, and the buffer come back as blocks) */
+			*buffer_link = buffer->next;
+			mixer_queue.owed += 2;
+			continue;
+		}
+		buffer_link = &buffer->next;
+	}
+	mixer_queue_publish();
+}
+
+/* (the game's: the DirectSound object's last release) leaves nothing with
+the mixer that a stream or buffer still alive does not hold: with the
+mixer's lock, which waits for a mix in progress to end, the game's thread
+takes its commands as the mixer would, and frees what comes back. The one
+place the game waits for the mixer: the game is closing its sound, and what
+was released must be freed whether a mixer runs or not */
+static void mixer_queue_drain(void)
+{
+	unsigned long pass;
+
+	/* (twice: what the first pass frees makes room for what was held back) */
+	for (pass = 0; pass < 2; pass++)
+	{
+		mixer_queue_sweep();
+		mixer_lock_take();
+		mixer_queue_take();
+		pthread_mutex_unlock(&mixer_lock);
+	}
+	mixer_queue_collect();
+}
+
 static void mix(float *output, unsigned long frames)
 {
 	struct sdl_stream *stream;
@@ -2122,6 +2940,8 @@ static void mix(float *output, unsigned long frames)
 	memset(output, 0, frames * output_channels * sizeof(float));
 	memset(reverb.send, 0, frames * sizeof(float));
 	pthread_mutex_lock(&mixer_lock);
+	if (mixer_queued)
+		mixer_queue_take();
 	enabled = reverb_enabled;
 	/* each voice once: after a voice the lock goes to a thread that waits
 	for it (mixer_hand_over), which may add or remove voices, so the list
@@ -2134,6 +2954,8 @@ static void mix(float *output, unsigned long frames)
 		stream->mixed_pass = mix_pass;
 		mix_voice(stream, output, reverb.send, frames);
 		mix_cut(stream, output, reverb.send, frames);
+		if (mixer_queued)
+			voice_done_publish(stream);
 		if (mixer_hand_over())
 			stream = NULL;
 	}
@@ -2188,15 +3010,24 @@ static void mix(float *output, unsigned long frames)
 /* ---------- output */
 
 /* how often and how long threads waited for the mixer since the last call
-(display.stats_log's line, port/linux/game/stats_log.c) */
+(display.stats_log's line, port/linux/game/stats_log.c): the calls that
+found its lock taken (mixer_lock_take), which with the queue is none while
+the game plays. It takes no lock itself */
 void dsound_mixer_wait_statistics(unsigned long *count, unsigned long *microseconds, unsigned long *longest)
 {
-	mixer_lock_take();
-	*count = mixer_wait_count;
-	*microseconds = mixer_wait_microseconds;
-	*longest = mixer_wait_longest;
-	mixer_wait_count = mixer_wait_microseconds = mixer_wait_longest = 0;
-	pthread_mutex_unlock(&mixer_lock);
+	*count = __atomic_exchange_n(&mixer_wait_count, 0, __ATOMIC_RELAXED);
+	*microseconds = __atomic_exchange_n(&mixer_wait_microseconds, 0, __ATOMIC_RELAXED);
+	*longest = __atomic_exchange_n(&mixer_wait_longest, 0, __ATOMIC_RELAXED);
+}
+
+/* (the game's thread) the queue's counts since the sound started: how often
+something of the game's found no room and was held back, and the mixer's
+faults; and the commands the mixer has yet to take */
+void dsound_mixer_queue_statistics(unsigned long *deferred, unsigned long *faults, unsigned long *waiting)
+{
+	*deferred = mixer_queue.deferred;
+	*faults = __atomic_load_n(&mixer_queue.faults, __ATOMIC_RELAXED);
+	*waiting = mixer_queue.written - __atomic_load_n(&mixer_queue.taken, __ATOMIC_ACQUIRE);
 }
 
 static SDL_AudioStream *audio_stream;
@@ -2297,6 +3128,19 @@ static void audio_start(void)
 	resampler_initialize();
 	resampler_phases_initialize();
 	reverb_initialize();
+	/* the queue, unless debug.mixer_lock: chosen before a stream or a buffer
+	exists and before a mixer runs, and the game's side starts from what
+	the mixer starts from (the queue) */
+	mixer_queued = !config_boolean("debug.mixer_lock");
+	mixer_wanted.settings.master_volume = master_volume;
+	mixer_wanted.settings.reverb_enabled = reverb_enabled;
+	mixer_wanted.settings.stereo_doppler_enabled = stereo_doppler_enabled;
+	mixer_wanted.settings.hrtf_enabled = hrtf_enabled;
+	mixer_wanted.settings.resampler_mode = resampler_mode;
+	mixer_wanted.listener = listener;
+	mixer_wanted.listener_given = listener;
+	mixer_wanted.environment = environment;
+	mixer_wanted.environment_serial = environment_serial;
 
 	if (config_boolean("audio.enabled") && platform_sdl_initialize())
 	{
@@ -2589,6 +3433,18 @@ static HRESULT STDMETHODCALLTYPE stream_flush(IDirectSoundStream *object)
 	return S_OK;
 }
 
+/* (dsound_sdl_stream_set_stereo_position's, from its arguments. record: the
+voice, under the lock, or what the game wants of it, with the queue. As the
+game gives a 3D channel, there is no maximum distance) */
+#define STEREO_POSITION_SET(record) \
+	(record)->stereo_positioned = positioned && stream->channels == 2; \
+	(record)->stereo_pan = pan < -1.0f ? -1.0f : (pan > 1.0f ? 1.0f : pan); \
+	(record)->stereo_distance = distance > 0.0f ? distance : 0.0f; \
+	(record)->stereo_distance_fade = distance_fade < 0.0f ? 0.0f : (distance_fade > 1.0f ? 1.0f : distance_fade); \
+	(record)->stereo_approach = approach == approach ? approach : 0.0f; \
+	(record)->minimum_distance = minimum_distance > 0.0f ? minimum_distance : 0.0f; \
+	(record)->maximum_distance = 3.4e38f;
+
 /* A stereo voice of a sound in the world (`positioned`) is panned towards
 it, `pan` from -1 (left) to 1 (right), and muffled and reverberated as a 3D
 voice is (its I3DL2 source, which the game sets as a 3D channel's), its room
@@ -2603,15 +3459,16 @@ void dsound_sdl_stream_set_stereo_position(IDirectSoundStream *object, BOOL posi
 {
 	struct sdl_stream *stream = stream_from_interface(object);
 
+	if (mixer_queued)
+	{
+		struct queued_stream *queued = (struct queued_stream *)object;
+
+		STEREO_POSITION_SET(&queued->wanted)
+		queued->wanted_changed = TRUE;
+		return;
+	}
 	mixer_lock_take();
-	stream->stereo_positioned = positioned && stream->channels == 2;
-	stream->stereo_pan = pan < -1.0f ? -1.0f : (pan > 1.0f ? 1.0f : pan);
-	stream->stereo_distance = distance > 0.0f ? distance : 0.0f;
-	stream->stereo_distance_fade = distance_fade < 0.0f ? 0.0f : (distance_fade > 1.0f ? 1.0f : distance_fade);
-	stream->stereo_approach = approach == approach ? approach : 0.0f;
-	/* (as the game gives a 3D channel: no maximum) */
-	stream->minimum_distance = minimum_distance > 0.0f ? minimum_distance : 0.0f;
-	stream->maximum_distance = 3.4e38f;
+	STEREO_POSITION_SET(stream)
 	pthread_mutex_unlock(&mixer_lock);
 }
 
@@ -2624,6 +3481,222 @@ static IDirectSoundStreamVtbl stream_vtable =
 	stream_process,
 	stream_discontinuity,
 	stream_flush,
+};
+
+/* ---------- stream interface, with the queue
+
+The same calls on the game's own record of the stream (queued_stream). None
+takes the mixer's lock, and none reads anything of the mixer's but the count
+a voice publishes (packets_done): the queue. */
+
+static struct queued_stream *queued_stream_from_interface(void *stream)
+{
+	return (struct queued_stream *)stream;
+}
+
+static ULONG STDMETHODCALLTYPE queued_stream_add_reference(IDirectSoundStream *object)
+{
+	struct queued_stream *stream = queued_stream_from_interface(object);
+
+	return ++stream->voice.reference_count;
+}
+
+/* gives a packet back to the game, as stream_complete_head does: its size
+and status, then the stream's callback or else the packet's event. (packet:
+a copy, as the callback may submit a packet into the place it had) */
+static void queued_packet_complete(struct queued_stream *stream, const XMEDIAPACKET *packet, DWORD status,
+	DWORD completed_size)
+{
+	if (packet->pdwCompletedSize)
+		*packet->pdwCompletedSize = completed_size;
+	if (packet->pdwStatus)
+		*packet->pdwStatus = status;
+	if (stream->voice.callback)
+		stream->voice.callback(stream->voice.context, packet->pContext, status);
+	else if (packet->hCompletionEvent)
+		SetEvent(packet->hCompletionEvent);
+}
+
+/* The game's packets go back to it at once, flushed, as under the lock; the
+mixer cuts the voice and drops its packets when it takes the flush, at its
+next mix (voice_cut), and until then plays what it has. A stream that holds
+no packet has nothing for the mixer to flush: its voice is empty too, or
+will be once the mixer has dropped the packets completed, and a voice
+starts over with its next packet whether flushed or not. */
+static HRESULT STDMETHODCALLTYPE queued_stream_flush(IDirectSoundStream *object)
+{
+	struct queued_stream *stream = queued_stream_from_interface(object);
+	unsigned int done;
+
+	if (stream->flushing)
+		return S_OK;
+	if (stream->packet_count)
+	{
+		done = __atomic_load_n(&stream->voice.packets_done, __ATOMIC_ACQUIRE);
+		/* (the mixer is told before the game's callbacks run: what they
+		do to the stream comes after its flush) */
+		stream->flushing = TRUE;
+		stream->flush_pending = TRUE;
+		queued_stream_emit(stream);
+		mixer_queue_publish();
+		queue_completing++;
+		while (stream->packet_count)
+		{
+			struct queued_packet *head = &stream->packets[stream->packet_head];
+			XMEDIAPACKET packet = head->packet;
+			/* (played out as far as the game knew: its size is whole) */
+			BOOL played = head->sent && (int)(done - head->number) > 0;
+
+			if (!head->sent)
+			{
+				/* (never the mixer's) */
+				free(head->samples);
+				stream->unsent--;
+			}
+			head->samples = NULL;
+			stream->packet_head = (stream->packet_head + 1) % MAXIMUM_STREAM_PACKETS;
+			stream->packet_count--;
+			/* Cancellation is synchronous. SUCCESS would let the game's
+			completion callback refill the stream we are stopping. */
+			queued_packet_complete(stream, &packet, XMEDIAPACKET_STATUS_FLUSHED, played ? packet.dwMaxSize : 0);
+		}
+		queue_completing--;
+		stream->flushing = FALSE;
+	}
+	/* (the next sound on the channel says where it is; the mixer hears it
+	with the voice's parameters, before its next packet) */
+	if (stream->wanted.stereo_positioned)
+	{
+		stream->wanted.stereo_positioned = FALSE;
+		stream->wanted_changed = TRUE;
+	}
+	return S_OK;
+}
+
+/* The last release flushes the stream and tells the mixer to let the voice
+go; the mixer hands the stream back when it has, and the game frees it then
+(mixer_queue_sweep, mixer_queue_collect). */
+static ULONG STDMETHODCALLTYPE queued_stream_release(IDirectSoundStream *object)
+{
+	struct queued_stream *stream = queued_stream_from_interface(object);
+	ULONG count = --stream->voice.reference_count;
+
+	if (count)
+		return count;
+	queued_stream_flush(object);
+	stream->remove_pending = TRUE;
+	mixer_queue_sweep();
+	return 0;
+}
+
+static HRESULT STDMETHODCALLTYPE queued_stream_get_status(IDirectSoundStream *object, LPDWORD status)
+{
+	struct queued_stream *stream = queued_stream_from_interface(object);
+
+	*status = stream->packet_count < MAXIMUM_STREAM_PACKETS ? XMO_STATUSF_ACCEPT_INPUT_DATA : 0;
+	return S_OK;
+}
+
+/* The packet joins the game's record of the stream, which is what the
+stream is full by, and goes to the mixer with the call if the ring has room
+(queued_stream_emit): a stream is never refused a packet for the ring's
+sake. */
+static HRESULT STDMETHODCALLTYPE queued_stream_process(IDirectSoundStream *object, LPCXMEDIAPACKET input, LPCXMEDIAPACKET output)
+{
+	struct queued_stream *stream = queued_stream_from_interface(object);
+	struct queued_packet *entry;
+	unsigned long frames = 0;
+	short *samples;
+
+	(void)output;
+	if (!input)
+		return E_INVALIDARG;
+	if (stream->packet_count == MAXIMUM_STREAM_PACKETS)
+		return E_OUTOFMEMORY;
+	samples = stream->voice.adpcm ?
+		decode_adpcm(input->pvBuffer, input->dwMaxSize, stream->voice.channels, &frames) :
+		decode_pcm(input->pvBuffer, input->dwMaxSize, stream->voice.channels, &frames);
+	entry = &stream->packets[(stream->packet_head + stream->packet_count) % MAXIMUM_STREAM_PACKETS];
+	entry->packet = *input;
+	entry->samples = samples;
+	entry->frames = samples ? frames : 0;
+	entry->sent = FALSE;
+	entry->number = 0;
+	if (input->pdwStatus)
+		*input->pdwStatus = XMEDIAPACKET_STATUS_PENDING;
+	if (input->pdwCompletedSize)
+		*input->pdwCompletedSize = 0;
+	stream->packet_count++;
+	stream->unsent++;
+	queued_stream_emit(stream);
+	mixer_queue_publish();
+	return S_OK;
+}
+
+/* (DirectSoundDoWork) completes the packets the mixer has played out, a
+stream's oldest first and the streams in the order of their list, as
+streams_complete_finished does. The mixer is told to drop each before the
+game's callback runs, so before whatever the callback submits */
+static void queued_streams_complete_finished(void)
+{
+	struct queued_stream *stream;
+
+	queue_completing++;
+	for (stream = queued_streams; stream; stream = stream->next)
+	{
+		unsigned int done;
+
+		if (!stream->packet_count || stream->remove_pending)
+			continue;
+		done = __atomic_load_n(&stream->voice.packets_done, __ATOMIC_ACQUIRE);
+		/* (not one a callback up the stack is flushing) */
+		while (stream->packet_count && !stream->flushing)
+		{
+			struct queued_packet *head = &stream->packets[stream->packet_head];
+			XMEDIAPACKET packet = head->packet;
+
+			if (!head->sent || (int)(done - head->number) <= 0)
+				break;
+			stream->packet_head = (stream->packet_head + 1) % MAXIMUM_STREAM_PACKETS;
+			stream->packet_count--;
+			stream->completes_pending++;
+			queued_stream_emit(stream);
+			queued_packet_complete(stream, &packet, XMEDIAPACKET_STATUS_SUCCESS, packet.dwMaxSize);
+		}
+	}
+	queue_completing--;
+}
+
+/* (DirectSoundDoWork) says when the queue held something back, or the
+mixer met what cannot happen: the first time, then each time there is twice
+as much of it */
+static void mixer_queue_report(void)
+{
+	static unsigned long deferred_said, faults_said;
+	unsigned long faults = __atomic_load_n(&mixer_queue.faults, __ATOMIC_RELAXED);
+
+	if (mixer_queue.deferred && mixer_queue.deferred >= 2 * deferred_said)
+	{
+		deferred_said = mixer_queue.deferred;
+		platform_log("sound: the mixer is not taking what the game sends it (held back %lu times so far); "
+			"nothing is lost", deferred_said);
+	}
+	if (faults && faults >= 2 * faults_said)
+	{
+		faults_said = faults;
+		platform_log("sound: the mixer's queue is out of step with the game (%lu faults so far)", faults_said);
+	}
+}
+
+static IDirectSoundStreamVtbl queued_stream_vtable =
+{
+	queued_stream_add_reference,
+	queued_stream_release,
+	stream_get_info,
+	queued_stream_get_status,
+	queued_stream_process,
+	stream_discontinuity,
+	queued_stream_flush,
 };
 
 /* ---------- the DirectSound object */
@@ -2648,7 +3721,13 @@ HRESULT WINAPI DirectSoundCreate(LPGUID device_id, LPDIRECTSOUND *result, LPUNKN
 ULONG WINAPI IDirectSound_Release(LPDIRECTSOUND sound)
 {
 	(void)sound;
-	return direct_sound.reference_count ? --direct_sound.reference_count : 0;
+	if (!direct_sound.reference_count)
+		return 0;
+	/* (the game is closing its sound: what it released is freed now,
+	whether a mixer runs or not) */
+	if (!--direct_sound.reference_count && mixer_queued)
+		mixer_queue_drain();
+	return direct_sound.reference_count;
 }
 
 VOID WINAPI DirectSoundDoWork(void)
@@ -2667,15 +3746,38 @@ VOID WINAPI DirectSoundDoWork(void)
 		int resampler = resampler_mode_read();
 
 		volume_read_at = config_changes();
-		mixer_lock_take();
-		master_volume = volume;
-		reverb_enabled = room;
-		stereo_doppler_enabled = stereo_doppler;
-		hrtf_enabled = hrtf;
-		resampler_mode = resampler;
-		pthread_mutex_unlock(&mixer_lock);
+		if (mixer_queued)
+		{
+			mixer_wanted.settings.master_volume = volume;
+			mixer_wanted.settings.reverb_enabled = room;
+			mixer_wanted.settings.stereo_doppler_enabled = stereo_doppler;
+			mixer_wanted.settings.hrtf_enabled = hrtf;
+			mixer_wanted.settings.resampler_mode = resampler;
+			mixer_wanted.settings_changed = TRUE;
+		}
+		else
+		{
+			mixer_lock_take();
+			master_volume = volume;
+			reverb_enabled = room;
+			stereo_doppler_enabled = stereo_doppler;
+			hrtf_enabled = hrtf;
+			resampler_mode = resampler;
+			pthread_mutex_unlock(&mixer_lock);
+		}
 	}
-	streams_complete_finished();
+	if (mixer_queued)
+	{
+		/* (what came back first: room for what the callbacks submit) */
+		mixer_queue_collect();
+		queued_streams_complete_finished();
+		mixer_queue_sweep();
+		mixer_queue_report();
+	}
+	else
+	{
+		streams_complete_finished();
+	}
 }
 
 VOID WINAPI DirectSoundUseFullHRTF(void)
@@ -2716,12 +3818,29 @@ HRESULT WINAPI IDirectSound_DownloadEffectsImage(LPDIRECTSOUND sound, LPCVOID im
 	return DS_OK;
 }
 
-HRESULT WINAPI IDirectSound_CommitDeferredSettings(LPDIRECTSOUND sound) { (void)sound; return DS_OK; }
+/* With the queue, what the game set since its last commit goes to the mixer
+here: the listener, the settings and every voice's parameters (the queue).
+Under the lock each took effect as it was set. */
+HRESULT WINAPI IDirectSound_CommitDeferredSettings(LPDIRECTSOUND sound)
+{
+	(void)sound;
+	if (mixer_queued)
+		mixer_queue_sweep();
+	return DS_OK;
+}
+
 HRESULT WINAPI IDirectSound_SetMixBinHeadroom(LPDIRECTSOUND sound, DWORD mix_bin_mask, DWORD headroom) { (void)sound; (void)mix_bin_mask; (void)headroom; return DS_OK; }
 HRESULT WINAPI IDirectSound_SetI3DL2Listener(LPDIRECTSOUND sound, LPCDSI3DL2LISTENER listener_properties, DWORD apply)
 {
 	(void)sound;
 	(void)apply;
+	if (mixer_queued)
+	{
+		mixer_wanted.environment = *listener_properties;
+		mixer_wanted.environment_serial++;
+		mixer_wanted.environment_changed = TRUE;
+		return DS_OK;
+	}
 	mixer_lock_take();
 	environment = *listener_properties;
 	environment_serial++;
@@ -2729,48 +3848,50 @@ HRESULT WINAPI IDirectSound_SetI3DL2Listener(LPDIRECTSOUND sound, LPCDSI3DL2LIST
 	return DS_OK;
 }
 
+/* sets something of the listener (record): the mixer's, under the lock, or
+what the game wants of it, which the next commit sends (the queue) */
+#define LISTENER_SETTER(body) \
+	if (mixer_queued) \
+	{ \
+		struct listener_state *record = &mixer_wanted.listener; \
+		body; \
+		mixer_wanted.listener_changed = TRUE; \
+	} \
+	else \
+	{ \
+		struct listener_state *record = &listener; \
+		mixer_lock_take(); \
+		body; \
+		pthread_mutex_unlock(&mixer_lock); \
+	} \
+	return DS_OK;
+
 HRESULT WINAPI IDirectSound_SetDistanceFactor(LPDIRECTSOUND sound, FLOAT factor, DWORD apply)
 {
 	(void)sound;
 	(void)apply;
-	mixer_lock_take();
-	listener.distance_factor = factor > 0.0f ? factor : 1.0f;
-	pthread_mutex_unlock(&mixer_lock);
-	return DS_OK;
+	LISTENER_SETTER(record->distance_factor = factor > 0.0f ? factor : 1.0f)
 }
 
 HRESULT WINAPI IDirectSound_SetRolloffFactor(LPDIRECTSOUND sound, FLOAT factor, DWORD apply)
 {
 	(void)sound;
 	(void)apply;
-	mixer_lock_take();
-	listener.rolloff_factor = factor >= 0.0f ? factor : 1.0f;
-	pthread_mutex_unlock(&mixer_lock);
-	return DS_OK;
+	LISTENER_SETTER(record->rolloff_factor = factor >= 0.0f ? factor : 1.0f)
 }
 
 HRESULT WINAPI IDirectSound_SetPosition(LPDIRECTSOUND sound, FLOAT x, FLOAT y, FLOAT z, DWORD apply)
 {
 	(void)sound;
 	(void)apply;
-	mixer_lock_take();
-	listener.position[0] = x;
-	listener.position[1] = y;
-	listener.position[2] = z;
-	pthread_mutex_unlock(&mixer_lock);
-	return DS_OK;
+	LISTENER_SETTER(record->position[0] = x; record->position[1] = y; record->position[2] = z)
 }
 
 HRESULT WINAPI IDirectSound_SetVelocity(LPDIRECTSOUND sound, FLOAT x, FLOAT y, FLOAT z, DWORD apply)
 {
 	(void)sound;
 	(void)apply;
-	mixer_lock_take();
-	listener.velocity[0] = x;
-	listener.velocity[1] = y;
-	listener.velocity[2] = z;
-	pthread_mutex_unlock(&mixer_lock);
-	return DS_OK;
+	LISTENER_SETTER(record->velocity[0] = x; record->velocity[1] = y; record->velocity[2] = z)
 }
 
 static void normalize3(float *vector)
@@ -2790,30 +3911,41 @@ HRESULT WINAPI IDirectSound_SetOrientation(LPDIRECTSOUND sound, FLOAT x_front, F
 {
 	(void)sound;
 	(void)apply;
-	mixer_lock_take();
-	listener.front[0] = x_front;
-	listener.front[1] = y_front;
-	listener.front[2] = z_front;
-	listener.top[0] = x_top;
-	listener.top[1] = y_top;
-	listener.top[2] = z_top;
-	normalize3(listener.front);
-	normalize3(listener.top);
-	pthread_mutex_unlock(&mixer_lock);
-	return DS_OK;
+	LISTENER_SETTER(
+		record->front[0] = x_front;
+		record->front[1] = y_front;
+		record->front[2] = z_front;
+		record->top[0] = x_top;
+		record->top[1] = y_top;
+		record->top[2] = z_top;
+		normalize3(record->front);
+		normalize3(record->top))
 }
 
 HRESULT WINAPI IDirectSound_CreateSoundStream(LPDIRECTSOUND sound, LPCDSSTREAMDESC description,
 	LPDIRECTSOUNDSTREAM *result, LPUNKNOWN outer)
 {
-	struct sdl_stream *stream = calloc(1, sizeof(*stream));
+	struct sdl_stream *stream;
+	struct queued_stream *queued = NULL;
 	const WAVEFORMATEX *format = description->lpwfxFormat;
 
 	(void)sound;
 	(void)outer;
+	/* (the sound has started, with the DirectSound object: the queue or
+	the lock is chosen) */
+	audio_start();
+	if (mixer_queued)
+	{
+		queued = calloc(1, sizeof(*queued));
+		stream = queued ? &queued->voice : NULL;
+	}
+	else
+	{
+		stream = calloc(1, sizeof(*stream));
+	}
 	if (!stream)
 		return E_OUTOFMEMORY;
-	stream->object.lpVtbl = &stream_vtable;
+	stream->object.lpVtbl = queued ? &queued_stream_vtable : &stream_vtable;
 	stream->reference_count = 1;
 	stream->callback = description->lpfnCallback;
 	stream->context = description->lpvContext;
@@ -2835,10 +3967,25 @@ HRESULT WINAPI IDirectSound_CreateSoundStream(LPDIRECTSOUND sound, LPCDSSTREAMDE
 	stream->minimum_distance = DS3D_DEFAULTMINDISTANCE;
 	stream->maximum_distance = DS3D_DEFAULTMAXDISTANCE;
 	resampler_reset(stream);
-	mixer_lock_take();
-	stream->next = streams;
-	streams = stream;
-	pthread_mutex_unlock(&mixer_lock);
+	if (queued)
+	{
+		/* (the voice is the game's to write until the mixer has it: from
+		here the game sets what it wants of it, and the mixer the voice) */
+		VOICE_PARAMETERS_COPY(&queued->wanted, stream);
+		queued->given = queued->wanted;
+		queued->add_pending = TRUE;
+		queued->next = queued_streams;
+		queued_streams = queued;
+		queued_stream_emit(queued);
+		mixer_queue_publish();
+	}
+	else
+	{
+		mixer_lock_take();
+		stream->next = streams;
+		streams = stream;
+		pthread_mutex_unlock(&mixer_lock);
+	}
 	*result = &stream->object;
 	return DS_OK;
 }
@@ -2848,30 +3995,51 @@ HRESULT WINAPI IDirectSound_CreateSoundStream(LPDIRECTSOUND sound, LPCDSSTREAMDE
 
 void __stdcall DirectSoundStopStream(LPDIRECTSOUNDSTREAM stream)
 {
-	stream_flush(stream);
+	if (mixer_queued)
+		queued_stream_flush(stream);
+	else
+		stream_flush(stream);
 }
 
+/* (with the queue, by the game's own count of the stream's packets, which
+are the same packets: those not yet completed) */
 unsigned long __stdcall DirectSoundGetStreamVoiceStatus(LPDIRECTSOUNDSTREAM stream)
 {
 	struct sdl_stream *record = stream_from_interface(stream);
 	unsigned long active;
 
+	if (mixer_queued)
+		return queued_stream_from_interface(stream)->packet_count != 0;
 	mixer_lock_take();
 	active = record->packet_count != 0;
 	pthread_mutex_unlock(&mixer_lock);
 	return active;
 }
 
+/* sets something of a stream (record; voice is the stream's voice, for what
+of it never changes): the voice's own, under the lock, or what the game
+wants of it, which goes to the mixer with the next commit or the stream's
+next packet or flush (the queue) */
 #define STREAM_SETTER(body) \
-	struct sdl_stream *record = stream_from_interface(stream); \
-	mixer_lock_take(); \
-	body; \
-	pthread_mutex_unlock(&mixer_lock); \
+	struct sdl_stream *voice = stream_from_interface(stream); \
+	if (mixer_queued) \
+	{ \
+		struct voice_parameters *record = &((struct queued_stream *)voice)->wanted; \
+		body; \
+		((struct queued_stream *)voice)->wanted_changed = TRUE; \
+	} \
+	else \
+	{ \
+		struct sdl_stream *record = voice; \
+		mixer_lock_take(); \
+		body; \
+		pthread_mutex_unlock(&mixer_lock); \
+	} \
 	return DS_OK;
 
 HRESULT WINAPI IDirectSoundStream_SetFrequency(LPDIRECTSOUNDSTREAM stream, DWORD frequency)
 {
-	STREAM_SETTER(record->frequency = frequency ? frequency : record->sample_rate)
+	STREAM_SETTER(record->frequency = frequency ? frequency : voice->sample_rate)
 }
 
 HRESULT WINAPI IDirectSoundStream_SetVolume(LPDIRECTSOUNDSTREAM stream, LONG volume)
@@ -2883,20 +4051,22 @@ HRESULT WINAPI IDirectSoundStream_SetVolume(LPDIRECTSOUNDSTREAM stream, LONG vol
 voice sends its left channel to the first, third, ... and its right to the
 second, fourth, ... (the game's stereo voices on AC-3 take front left, front
 right, back left, back right). The crosstalk, reverb and effect sends are not
-speakers. volumes is NULL for 0 dB. */
-static void stream_set_surround_bins(struct sdl_stream *record, DWORD mix_bin_mask, const LONG *volumes, BOOL clear)
+speakers. volumes is NULL for 0 dB. (bins: a voice's surround_bins, or the
+game's of it with the queue; channels: the voice's) */
+static void stream_set_surround_bins(float (*bins)[MAXIMUM_OUTPUT_CHANNELS], unsigned long channels,
+	DWORD mix_bin_mask, const LONG *volumes, BOOL clear)
 {
 	unsigned long bit, index = 0;
 
 	if (clear)
-		memset(record->surround_bins, 0, sizeof(record->surround_bins));
+		memset(bins, 0, 2 * sizeof(bins[0]));
 	for (bit = 0; bit < 32; bit++)
 	{
 		if (!(mix_bin_mask & (1UL << bit)))
 			continue;
 		if ((1UL << bit) & DSMIXBIN_SPEAKER_MASK)
 		{
-			record->surround_bins[record->channels == 2 ? index & 1 : 0][bit] =
+			bins[channels == 2 ? index & 1 : 0][bit] =
 				volumes ? gain_from_millibels(volumes[index]) : 1.0f;
 		}
 		index++;
@@ -2908,29 +4078,33 @@ HRESULT WINAPI IDirectSoundStream_SetMixBins(LPDIRECTSOUNDSTREAM stream, DWORD m
 	STREAM_SETTER(
 		record->mix_left = (mix_bin_mask & DSMIXBIN_FRONT_LEFT) ? 1.0f : 0.0f;
 		record->mix_right = (mix_bin_mask & DSMIXBIN_FRONT_RIGHT) ? 1.0f : 0.0f;
-		stream_set_surround_bins(record, mix_bin_mask, NULL, TRUE))
+		stream_set_surround_bins(record->surround_bins, voice->channels, mix_bin_mask, NULL, TRUE))
 }
 
-/* volumes come in the order of the set bits of the mask */
-HRESULT WINAPI IDirectSoundStream_SetMixBinVolumes(LPDIRECTSOUNDSTREAM stream, DWORD mix_bin_mask, const LONG *volumes)
+/* the front pair's gains of a mask's volumes, and the speaker bins' */
+static void stream_set_mix_bin_volumes(float *mix_left, float *mix_right, float (*bins)[MAXIMUM_OUTPUT_CHANNELS],
+	unsigned long channels, DWORD mix_bin_mask, const LONG *volumes)
 {
-	struct sdl_stream *record = stream_from_interface(stream);
 	unsigned long bit, index = 0;
 
-	mixer_lock_take();
 	for (bit = 0; bit < 32; bit++)
 	{
 		if (!(mix_bin_mask & (1UL << bit)))
 			continue;
 		if ((1UL << bit) == DSMIXBIN_FRONT_LEFT)
-			record->mix_left = gain_from_millibels(volumes[index]);
+			*mix_left = gain_from_millibels(volumes[index]);
 		else if ((1UL << bit) == DSMIXBIN_FRONT_RIGHT)
-			record->mix_right = gain_from_millibels(volumes[index]);
+			*mix_right = gain_from_millibels(volumes[index]);
 		index++;
 	}
-	stream_set_surround_bins(record, mix_bin_mask, volumes, FALSE);
-	pthread_mutex_unlock(&mixer_lock);
-	return DS_OK;
+	stream_set_surround_bins(bins, channels, mix_bin_mask, volumes, FALSE);
+}
+
+/* volumes come in the order of the set bits of the mask */
+HRESULT WINAPI IDirectSoundStream_SetMixBinVolumes(LPDIRECTSOUNDSTREAM stream, DWORD mix_bin_mask, const LONG *volumes)
+{
+	STREAM_SETTER(stream_set_mix_bin_volumes(&record->mix_left, &record->mix_right, record->surround_bins,
+		voice->channels, mix_bin_mask, volumes))
 }
 
 HRESULT WINAPI IDirectSoundStream_SetMode(LPDIRECTSOUNDSTREAM stream, DWORD mode, DWORD apply)
@@ -3017,9 +4191,18 @@ HRESULT WINAPI IDirectSoundStream_SetConeOutsideVolume(LPDIRECTSOUNDSTREAM strea
 
 /* ---------- buffers */
 
+/* (with the queue) what the call changed of the buffer goes to the mixer
+with the call */
+static void queued_buffer_send(struct queued_buffer *queued)
+{
+	queued_buffer_emit(queued);
+	mixer_queue_publish();
+}
+
 HRESULT WINAPI DirectSoundCreateBuffer(LPCDSBUFFERDESC description, LPDIRECTSOUNDBUFFER *result)
 {
 	struct sdl_buffer *buffer;
+	struct queued_buffer *queued = NULL;
 	const WAVEFORMATEX *format;
 
 	if (!result)
@@ -3032,7 +4215,18 @@ HRESULT WINAPI DirectSoundCreateBuffer(LPCDSBUFFERDESC description, LPDIRECTSOUN
 		(format->wFormatTag != WAVE_FORMAT_XBOX_ADPCM &&
 			(format->wFormatTag != WAVE_FORMAT_PCM || format->wBitsPerSample != 16)))
 		return DSERR_UNSUPPORTED;
-	buffer = calloc(1, sizeof(*buffer));
+	/* (before the buffer exists: the sound's start chooses the queue or the
+	lock) */
+	audio_start();
+	if (mixer_queued)
+	{
+		queued = calloc(1, sizeof(*queued));
+		buffer = queued ? &queued->voice : NULL;
+	}
+	else
+	{
+		buffer = calloc(1, sizeof(*buffer));
+	}
 	if (!buffer)
 		return E_OUTOFMEMORY;
 	buffer->reference_count = 1;
@@ -3042,12 +4236,21 @@ HRESULT WINAPI DirectSoundCreateBuffer(LPCDSBUFFERDESC description, LPDIRECTSOUN
 	buffer->block_bytes = buffer->channels * (buffer->adpcm ? XBOX_ADPCM_BLOCK_BYTES : 2);
 	buffer->block_frames = buffer->adpcm ? XBOX_ADPCM_BLOCK_SAMPLES : 1;
 	buffer->volume = (float)config_real("audio.effects_volume");
-	mixer_lock_take();
-	buffer->next = buffers;
-	buffers = buffer;
-	pthread_mutex_unlock(&mixer_lock);
+	if (queued)
+	{
+		queued->add_pending = TRUE;
+		queued->next = queued_buffers;
+		queued_buffers = queued;
+		queued_buffer_send(queued);
+	}
+	else
+	{
+		mixer_lock_take();
+		buffer->next = buffers;
+		buffers = buffer;
+		pthread_mutex_unlock(&mixer_lock);
+	}
 	*result = (LPDIRECTSOUNDBUFFER)buffer;
-	audio_start();
 	return DS_OK;
 }
 
@@ -3066,6 +4269,25 @@ ULONG WINAPI IDirectSoundBuffer_Release(LPDIRECTSOUNDBUFFER buffer)
 
 	if (!record)
 		return 0;
+	if (mixer_queued)
+	{
+		struct queued_buffer *queued = (struct queued_buffer *)buffer;
+
+		count = --record->reference_count;
+		if (!count)
+		{
+			/* (samples the mixer was never sent are the game's to free;
+			the mixer hands back the buffer and the samples it has, and
+			the game frees them then: mixer_queue_sweep) */
+			if (queued->wanted.flags & BUFFER_CHANGE_DATA)
+				free(queued->wanted.samples);
+			queued->wanted.samples = NULL;
+			queued->wanted.flags = 0;
+			queued->remove_pending = TRUE;
+			mixer_queue_sweep();
+		}
+		return count;
+	}
 	mixer_lock_take();
 	count = --record->reference_count;
 	if (!count)
@@ -3097,6 +4319,24 @@ HRESULT WINAPI IDirectSoundBuffer_SetBufferData(LPDIRECTSOUNDBUFFER buffer, LPVO
 		if (!samples)
 			return E_OUTOFMEMORY;
 	}
+	if (mixer_queued)
+	{
+		struct queued_buffer *queued = (struct queued_buffer *)buffer;
+
+		/* (samples held back and never sent give way to these. New data
+		stops the buffer at its start, its loop the whole of it: a loop, a
+		position, a stop or a start held back is over) */
+		if (queued->wanted.flags & BUFFER_CHANGE_DATA)
+			free(queued->wanted.samples);
+		queued->wanted.flags &= BUFFER_CHANGE_LOOPING | BUFFER_CHANGE_RATE | BUFFER_CHANGE_VOLUME;
+		queued->wanted.flags |= BUFFER_CHANGE_DATA;
+		queued->wanted.samples = samples;
+		queued->wanted.frames = frames;
+		queued->frames = queued->loop_end = frames;
+		queued->loop_start = 0;
+		queued_buffer_send(queued);
+		return DS_OK;
+	}
 	mixer_lock_take();
 	free(record->samples);
 	record->samples = samples;
@@ -3117,6 +4357,16 @@ HRESULT WINAPI IDirectSoundBuffer_Play(LPDIRECTSOUNDBUFFER buffer, DWORD reserve
 	(void)reserved2;
 	if (!record)
 		return DSERR_INVALIDCALL;
+	if (mixer_queued)
+	{
+		struct queued_buffer *queued = (struct queued_buffer *)buffer;
+
+		queued->looping = (flags & DSBPLAY_LOOPING) != 0;
+		queued->wanted.looping = queued->looping;
+		queued->wanted.flags |= BUFFER_CHANGE_LOOPING | BUFFER_CHANGE_PLAY;
+		queued_buffer_send(queued);
+		return DS_OK;
+	}
 	mixer_lock_take();
 	record->looping = (flags & DSBPLAY_LOOPING) != 0;
 	if (record->looping && record->position >= record->loop_end)
@@ -3132,6 +4382,16 @@ HRESULT WINAPI IDirectSoundBuffer_Stop(LPDIRECTSOUNDBUFFER buffer)
 
 	if (!record)
 		return DSERR_INVALIDCALL;
+	if (mixer_queued)
+	{
+		struct queued_buffer *queued = (struct queued_buffer *)buffer;
+
+		/* (a start held back is over) */
+		queued->wanted.flags &= ~(unsigned long)BUFFER_CHANGE_PLAY;
+		queued->wanted.flags |= BUFFER_CHANGE_STOP;
+		queued_buffer_send(queued);
+		return DS_OK;
+	}
 	mixer_lock_take();
 	record->playing = FALSE;
 	record->current_volume = 0;
@@ -3146,6 +4406,20 @@ HRESULT WINAPI IDirectSoundBuffer_SetCurrentPosition(LPDIRECTSOUNDBUFFER buffer,
 
 	if (!record || play_cursor % record->block_bytes)
 		return DSERR_INVALIDCALL;
+	if (mixer_queued)
+	{
+		struct queued_buffer *queued = (struct queued_buffer *)buffer;
+
+		if (play_cursor / record->block_bytes > queued->frames / record->block_frames)
+			return DSERR_INVALIDCALL;
+		frame = play_cursor / record->block_bytes * record->block_frames;
+		if (frame >= queued->frames && (frame || queued->frames))
+			return DSERR_INVALIDCALL;
+		queued->wanted.position = queued->looping && frame >= queued->loop_end ? queued->loop_start : frame;
+		queued->wanted.flags |= BUFFER_CHANGE_POSITION;
+		queued_buffer_send(queued);
+		return DS_OK;
+	}
 	mixer_lock_take();
 	if (play_cursor / record->block_bytes > record->frames / record->block_frames)
 	{
@@ -3170,6 +4444,23 @@ HRESULT WINAPI IDirectSoundBuffer_SetLoopRegion(LPDIRECTSOUNDBUFFER buffer, DWOR
 
 	if (!record || loop_start % record->block_bytes || loop_length % record->block_bytes || !loop_length)
 		return DSERR_INVALIDCALL;
+	if (mixer_queued)
+	{
+		struct queued_buffer *queued = (struct queued_buffer *)buffer;
+
+		if (loop_start / record->block_bytes > queued->frames / record->block_frames ||
+			loop_length / record->block_bytes > queued->frames / record->block_frames)
+			return DSERR_INVALIDCALL;
+		start = loop_start / record->block_bytes * record->block_frames;
+		length = loop_length / record->block_bytes * record->block_frames;
+		if (start >= queued->frames || length > queued->frames - start)
+			return DSERR_INVALIDCALL;
+		queued->loop_start = queued->wanted.loop_start = start;
+		queued->loop_end = queued->wanted.loop_end = start + length;
+		queued->wanted.flags |= BUFFER_CHANGE_LOOP;
+		queued_buffer_send(queued);
+		return DS_OK;
+	}
 	mixer_lock_take();
 	if (loop_start / record->block_bytes > record->frames / record->block_frames ||
 		loop_length / record->block_bytes > record->frames / record->block_frames)
@@ -3208,6 +4499,15 @@ HRESULT WINAPI IDirectSoundBuffer_SetPitch(LPDIRECTSOUNDBUFFER buffer, LONG pitc
 	rate = 48000.0 * pow(2.0, (double)pitch / 4096.0);
 	if (rate < DSBFREQUENCY_MIN) rate = DSBFREQUENCY_MIN;
 	if (rate > DSBFREQUENCY_MAX) rate = DSBFREQUENCY_MAX;
+	if (mixer_queued)
+	{
+		struct queued_buffer *queued = (struct queued_buffer *)buffer;
+
+		queued->wanted.rate = rate;
+		queued->wanted.flags |= BUFFER_CHANGE_RATE;
+		queued_buffer_send(queued);
+		return DS_OK;
+	}
 	mixer_lock_take();
 	record->rate = rate;
 	pthread_mutex_unlock(&mixer_lock);
@@ -3223,6 +4523,15 @@ HRESULT WINAPI IDirectSoundBuffer_SetVolume(LPDIRECTSOUNDBUFFER buffer, LONG vol
 		return DSERR_INVALIDCALL;
 	if (volume > 0) volume = 0;
 	gain = gain_from_millibels(volume) * (float)config_real("audio.effects_volume");
+	if (mixer_queued)
+	{
+		struct queued_buffer *queued = (struct queued_buffer *)buffer;
+
+		queued->wanted.volume = gain;
+		queued->wanted.flags |= BUFFER_CHANGE_VOLUME;
+		queued_buffer_send(queued);
+		return DS_OK;
+	}
 	mixer_lock_take();
 	record->volume = gain;
 	pthread_mutex_unlock(&mixer_lock);
