@@ -1108,6 +1108,11 @@ void *_texture_cache_bitmap_get_hardware_format(
 				xbox_texture_cache_globals.textures,
 				bitmap->cache_block_index);
 
+			/* port: how long the caller waits for the texture, counted
+			(halo_wait.h) */
+			unsigned long long wait_begun = 0;
+			boolean waited = FALSE;
+
 			lruv_block_touch(
 				xbox_texture_cache_globals.cache,
 				bitmap->cache_block_index);
@@ -1120,6 +1125,11 @@ void *_texture_cache_bitmap_get_hardware_format(
 						tag_get_name(bitmap->tag_index));
 				}
 				cache_file_promote_read(texture->read_request_handle);
+				/* port: and read here, by the thread that needs it, unless the
+				cache files' thread already is (cache_files_windows.c) */
+				waited = TRUE;
+				wait_begun = halo_wait_begun();
+				cache_file_read_now(&texture->loaded);
 			}
 			do
 			{
@@ -1141,6 +1151,10 @@ void *_texture_cache_bitmap_get_hardware_format(
 				}
 			}
 			while (!hardware_format && block);
+			if (waited)
+			{
+				halo_wait_ended(_halo_wait_texture, wait_begun);
+			}
 		}
 	}
 	else

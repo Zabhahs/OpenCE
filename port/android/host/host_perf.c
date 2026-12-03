@@ -11,7 +11,11 @@ each role a core of its own, so that the scheduler does not stack two of
 them on one core while another idles, and a priority: the mixer's is
 audio's, as it has a deadline every callback. The app's other threads (the
 cache's reader, the timers, the network's, SDL's and the Java side's) are
-kept to the cores that are left, when the roles register and every few
+kept off the game's core only: the GL thread's and the mixer's cores have
+time to spare, which their priorities keep for them first, and a reader
+kept to the one core left over (four cores, three roles) waited behind every
+other thread there while the game waited for it. They are placed when the
+roles register and every few
 seconds after for the ones started since: a pinned thread cannot move out
 of the way of one that lands on its core. A device with fewer cores keeps
 the scheduler's own placing.
@@ -20,8 +24,8 @@ With display.stats_log the thread that presents frames writes two lines a
 second to the log:
 
   PERF fps=59.9 frame_ms p50=16.7 p95=16.9 p99=17.2 max=33.4 cpu_ms game=9.10 gl=5.20 audio=3.90 other=1.20 gpu_ms=7.4
-    wait_ms gl_call=0.00 gl_frame=0.31 gl_queue=0.00 trap=0.00 audio=0.00 disk=0.00 pacing=0.00
-    waits gl_call=0.0 gl_frame=0.2 gl_queue=0.0 trap=0.0 audio=0.0 disk=0.0 pacing=0.0
+    wait_ms gl_call=0.00 gl_frame=0.31 gl_queue=0.00 trap=0.00 audio=0.00 disk=0.00 pacing=0.00 texture=0.00
+    waits gl_call=0.0 gl_frame=0.2 gl_queue=0.0 trap=0.0 audio=0.0 disk=0.0 pacing=0.0 texture=0.0
   PERFT 167 166 168 ...
 
 frame_ms: the times between presents in that second. cpu_ms: each role's
@@ -98,8 +102,8 @@ static uint64_t clock_nanoseconds(clockid_t clock)
 	return (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
 }
 
-/* keeps every thread of the process that has no role to the cores the
-roles do not have, and each role's to its own again: Android moves a
+/* keeps every thread of the process that has no role off the game's core,
+and each role's to its own again: Android moves a
 process between its groups of cores as the app comes to the front, which
 gives every thread the group's cores back. (Threads are the tasks of
 /proc/self/task; one that ends while this runs fails its call, which is
@@ -115,8 +119,11 @@ static void place_other_threads(void)
 	if (!placement_enabled || cores < 4)
 		return;
 	CPU_ZERO(&set);
-	for (core = 0; core < (int)cores - HOST_PERF_ROLES; core++)
-		CPU_SET(core, &set);
+	for (core = 0; core < (int)cores; core++)
+	{
+		if (core != (int)cores - 1 - roles[HOST_PERF_ROLE_GAME].core_from_last)
+			CPU_SET(core, &set);
+	}
 	tasks = opendir("/proc/self/task");
 	if (!tasks)
 		return;
@@ -191,7 +198,7 @@ static volatile uint32_t waited_nanoseconds[HOST_PERF_WAITS];
 static volatile uint32_t waited_count[HOST_PERF_WAITS];
 static const char *const wait_names[HOST_PERF_WAITS] =
 {
-	"gl_call", "gl_frame", "gl_queue", "trap", "audio", "disk", "pacing"
+	"gl_call", "gl_frame", "gl_queue", "trap", "audio", "disk", "pacing", "texture"
 };
 
 static GLuint timer_queries[TIMER_QUERIES];

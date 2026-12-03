@@ -612,6 +612,22 @@ static ssize_t read_some(struct platform_file *file, void *buffer, size_t count,
 		read(file->descriptor, buffer, count);
 }
 
+/* one bounce buffer kept between reads, for whichever thread reads next (a
+new one for every read was 256 KB mapped, cleared and unmapped each time) */
+static void *bounce_spare;
+
+static char *bounce_take(void)
+{
+	char *staging = __sync_lock_test_and_set(&bounce_spare, NULL);
+
+	return staging ? staging : malloc(READ_BOUNCE_SIZE);
+}
+
+static void bounce_give(char *staging)
+{
+	free(__sync_lock_test_and_set(&bounce_spare, staging));
+}
+
 static BOOL read_at(struct platform_file *file, LPVOID buffer, DWORD count, LPDWORD bytes_read,
 	BOOL positioned, unsigned long long offset)
 {
@@ -623,18 +639,50 @@ static BOOL read_at(struct platform_file *file, LPVOID buffer, DWORD count, LPDW
 	so a texture uploaded while the read is in flight is refreshed. */
 	BOOL bounce = platform_is_contiguous(buffer) ||
 		platform_is_contiguous((char *)buffer + (count ? count - 1 : 0));
-	char *staging = bounce ? malloc(count < READ_BOUNCE_SIZE ? count : READ_BOUNCE_SIZE) : NULL;
+	char *staging = NULL;
+	/* The 32-bit Android guest reads into guest memory itself first, without
+	the copy (a texture is read whenever its cache block was reused, on the
+	thread that waits to draw it): the pages are unprotected and counted as
+	written before the read. If the renderer protects one again meanwhile
+	(it has uploaded what was there), the kernel's read stops at that page,
+	and the rest goes through the bounce buffer, whose copy faults and is
+	seen as before. */
+#ifdef HALO_ARM32_GUEST
+	BOOL direct = bounce;
+#else
+	BOOL direct = FALSE;
+#endif
 
-	if (bounce && !staging)
-	{
-		SetLastError(ERROR_NOT_ENOUGH_MEMORY);
-		return FALSE;
-	}
 	while (total < count)
 	{
 		size_t wanted = count - total;
 		ssize_t result;
 
+		if (direct)
+		{
+			memory_watch_prepare_write((char *)buffer + total, (unsigned long)wanted);
+			result = read_some(file, (char *)buffer + total, wanted, positioned, offset + total);
+			if (result < 0 && errno == EINTR)
+				continue;
+			if (result > 0)
+				total += (DWORD)result;
+			/* (short of what was asked, or refused: a protected page, or the
+			file's end, which the bounced read below then finds) */
+			if (result < 0 || (size_t)result < wanted)
+				direct = FALSE;
+			continue;
+		}
+		if (bounce && !staging)
+		{
+			staging = bounce_take();
+			if (!staging)
+			{
+				SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+				if (bytes_read)
+					*bytes_read = total;
+				return FALSE;
+			}
+		}
 		if (bounce && wanted > READ_BOUNCE_SIZE)
 			wanted = READ_BOUNCE_SIZE;
 		result = read_some(file, bounce ? staging : (char *)buffer + total, wanted, positioned, offset + total);
@@ -645,7 +693,8 @@ static BOOL read_at(struct platform_file *file, LPVOID buffer, DWORD count, LPDW
 			platform_set_last_error_from_errno(errno);
 			if (bytes_read)
 				*bytes_read = total;
-			free(staging);
+			if (staging)
+				bounce_give(staging);
 			return FALSE;
 		}
 		if (result == 0)
@@ -659,7 +708,8 @@ static BOOL read_at(struct platform_file *file, LPVOID buffer, DWORD count, LPDW
 		}
 		total += (DWORD)result;
 	}
-	free(staging);
+	if (staging)
+		bounce_give(staging);
 	if (bytes_read)
 		*bytes_read = total;
 	return TRUE;

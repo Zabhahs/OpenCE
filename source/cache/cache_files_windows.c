@@ -776,6 +776,58 @@ void cache_file_promote_read(
 	return;
 }
 
+/* port: a thread that waits for a read does it itself, unless the cache
+files' thread has begun it: that thread reads one request at a time, in its
+own order, when it is run, and the waiter (the game's thread, for a texture
+it is about to draw) did nothing but yield meanwhile. Android only, where
+this was measured to matter; Windows' reads complete on the thread that
+issued them, in its alertable waits, which a waiter here does not make. */
+void cache_file_read_now(
+	boolean volatile *completion_flag_reference)
+{
+#ifdef HALO_ANDROID
+	short request_index;
+
+	if (cache_file_globals.open_map_file_index == NONE || !cache_file_globals.requests)
+	{
+		return;
+	}
+	for (request_index = 0;
+		request_index < MAXIMUM_SIMULTANEOUS_CACHE_REQUESTS;
+		request_index++)
+	{
+		struct cache_file_request *request = cache_file_globals.requests + request_index;
+
+		if (request->pending &&
+			request->overlapped.hEvent == (HANDLE)completion_flag_reference &&
+			__sync_bool_compare_and_swap(&request->running, FALSE, TRUE))
+		{
+			if (!*(volatile boolean *)&request->pending ||
+				request->overlapped.hEvent != (HANDLE)completion_flag_reference)
+			{
+				request->running = FALSE;
+				continue;
+			}
+			cached_map_issue_async_read(
+				cached_map_file_get_handle(cache_file_globals.open_map_file_index),
+				&request->overlapped,
+				request->buffer,
+				request->size,
+				request->overlapped.Offset,
+				(volatile boolean *)request->overlapped.hEvent,
+				cache_file_read_io_completion_routine);
+			/* (its completion routine, queued for this thread) */
+			SleepEx(0, TRUE);
+			break;
+		}
+	}
+#else
+	(void)completion_flag_reference;
+#endif
+
+	return;
+}
+
 void cache_file_block_until_not_busy(
 	void)
 {
@@ -928,9 +980,13 @@ short cache_file_read(
 	request->overlapped.OffsetHigh = 0;
 	request->overlapped.Offset = offset;
 	request->buffer = buffer;
-	request->pending = TRUE;
+	/* port: pending last, with the rest of the request in place: the cache
+	files' thread, or a thread that waits for the read (cache_file_read_now),
+	takes a pending request by setting running, which is no longer cleared
+	here (a slot is free once its last read's completion has cleared it) */
 	request->blocking = blocking;
-	request->running = FALSE;
+	__sync_synchronize();
+	request->pending = TRUE;
 	cache_file_windows_thread_wake();
 
 	return request_index;
@@ -1221,11 +1277,18 @@ static void cache_file_windows_thread_proc(
 			}
 
 			file = cached_map_file_get_handle(cache_file_globals.open_map_file_index);
-			match_assert(
-				"c:\\halo\\SOURCE\\cache\\cache_files_windows.c",
-				1327,
-				!best_request->running);
-			best_request->running = TRUE;
+			/* port: taken by setting running, which a thread waiting for the
+			read may do first (cache_file_read_now); and still pending once
+			taken, or it was read and completed meanwhile */
+			if (!__sync_bool_compare_and_swap(&best_request->running, FALSE, TRUE))
+			{
+				continue;
+			}
+			if (!*(volatile boolean *)&best_request->pending)
+			{
+				best_request->running = FALSE;
+				continue;
+			}
 			cached_map_issue_async_read(
 				file,
 				&best_request->overlapped,
@@ -1234,6 +1297,14 @@ static void cache_file_windows_thread_proc(
 				best_request->overlapped.Offset,
 				(volatile boolean *)best_request->overlapped.hEvent,
 				cache_file_read_io_completion_routine);
+#ifndef HALO_WINDOWS
+			/* port: the port's ReadFileEx has read the file when it returns,
+			and the completion routine runs at this thread's next alertable
+			wait: here, not after every other pending request has been read
+			too, which kept each one's block locked and its waiter waiting
+			until the last was done */
+			SleepEx(0, TRUE);
+#endif
 		}
 	}
 

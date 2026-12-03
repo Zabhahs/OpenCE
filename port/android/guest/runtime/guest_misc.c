@@ -10,6 +10,23 @@ musl provides.
 
 #include <math.h>
 #include <string.h>
+#include <time.h>
+
+/* halo_wait.h's: a wait of the game's thread, timed and told to the app */
+unsigned long long halo_wait_begun(void)
+{
+	struct timespec now;
+
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return (unsigned long long)now.tv_sec * 1000000000ULL + (unsigned long long)now.tv_nsec;
+}
+
+void halo_wait_ended(int kind, unsigned long long begun)
+{
+	unsigned long long taken = halo_wait_begun() - begun;
+
+	host_perf_guest_waited((unsigned int)kind, taken > 0xffffffffULL ? 0xffffffffU : (unsigned int)taken);
+}
 
 /* Darwin's combined sine and cosine, which clang substitutes for
 sin()/cos() pairs of the same argument */

@@ -57,6 +57,7 @@ host_gl_get_string
 host_gl_has_extension
 host_gl_read_buffer
 host_gl_read_buffer_later
+host_perf_guest_waited
 host_gl_read_buffer_result
 host_gl_buffer_write
 host_gl_fence_frame

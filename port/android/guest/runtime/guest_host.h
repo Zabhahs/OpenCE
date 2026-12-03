@@ -121,6 +121,9 @@ frame's GL calls and kept by the host, for host_gl_read_buffer_result to
 hand over at a later present (1 with the bytes and the serial the read was
 asked with, 0 while there is no result) */
 void host_gl_read_buffer_later(unsigned int buffer, unsigned int offset, unsigned int size, unsigned int serial);
+/* a wait of the game's thread, for the log's PERF line: its kind
+(port/linux/include/halo_wait.h) and how long (port/android/host/host_perf.c) */
+void host_perf_guest_waited(unsigned int kind, unsigned int nanoseconds);
 int host_gl_read_buffer_result(void *data, unsigned int size, unsigned int *serial);
 /* unsynchronized write into the buffer bound to target */
 void host_gl_buffer_write(unsigned int target, unsigned int offset, unsigned int size, const void *data);

@@ -21,6 +21,7 @@ and the debug keyboard that the game's console reads.
 #include "xiso.h"
 #include "touch_input.h"
 #include "../game/text_filter.h"
+#include "halo_wait.h"
 
 #include <SDL3/SDL.h>
 #include <stdio.h>
@@ -1573,14 +1574,16 @@ static Uint64 platform_ticks_ns(void)
 	return (Uint64)now.tv_sec * 1000000000ull + (Uint64)now.tv_nsec;
 }
 
-static void platform_sleep_ns(Uint64 duration)
+/* (until a time of platform_ticks_ns' clock, not for a duration: a sleep
+that starts late, or is interrupted and resumed, still ends on time) */
+static void platform_sleep_until_ns(Uint64 deadline)
 {
-	struct timespec request, remaining;
+	struct timespec request;
 
-	request.tv_sec = (time_t)(duration / 1000000000ull);
-	request.tv_nsec = (long)(duration % 1000000000ull);
-	while (nanosleep(&request, &remaining) == -1 && errno == EINTR)
-		request = remaining;
+	request.tv_sec = (time_t)(deadline / 1000000000ull);
+	request.tv_nsec = (long)(deadline % 1000000000ull);
+	while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &request, NULL) == EINTR)
+		;
 }
 #endif
 
@@ -1645,7 +1648,11 @@ void platform_video_swap(void)
 	if (next_frame > now)
 	{
 #ifdef HALO_ANDROID
-		platform_sleep_ns(next_frame - now);
+		/* (counted with the game thread's other waits: halo_wait.h) */
+		unsigned long long wait_begun = halo_wait_begun();
+
+		platform_sleep_until_ns(next_frame);
+		halo_wait_ended(_halo_wait_pacing, wait_begun);
 #else
 		SDL_DelayPrecise(next_frame - now);
 #endif

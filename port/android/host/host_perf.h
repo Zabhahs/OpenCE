@@ -31,8 +31,9 @@ void host_perf_presented(void);
 a GL call it has to wait for (host_gl_thread.c), a frame still queued ahead
 of its present, a full queue, a misaligned access the host performs
 (host_memory.c), and, told by the guest (host_perf_guest_waited): the
-mixer's lock, a texture not yet read from the disk, the frame limiter's
-sleep */
+mixer's lock, a file read or written (a sound, a checkpoint), the frame
+limiter's sleep, and a texture not yet read from the map
+(port/linux/include/halo_wait.h has the same numbers) */
 enum
 {
 	HOST_PERF_WAIT_GL_CALL,
@@ -42,6 +43,7 @@ enum
 	HOST_PERF_WAIT_AUDIO,
 	HOST_PERF_WAIT_DISK,
 	HOST_PERF_WAIT_PACING,
+	HOST_PERF_WAIT_TEXTURE,
 	HOST_PERF_WAITS
 };
 

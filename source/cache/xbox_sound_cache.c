@@ -728,6 +728,20 @@ boolean _sound_cache_sound_request(
 
 				result = TRUE;
 			}
+			/* port: a caller that waits for the sound reads it itself, unless
+			the cache files' thread already is (cache_files_windows.c), and its
+			wait is counted (halo_wait.h) */
+			else if (block)
+			{
+				unsigned long long wait_begun = halo_wait_begun();
+
+				cache_file_read_now(&cache_sound->loaded);
+				if (!cache_sound->loaded)
+				{
+					SwitchToThread();
+				}
+				halo_wait_ended(_halo_wait_disk, wait_begun);
+			}
 			else
 			{
 				SwitchToThread();

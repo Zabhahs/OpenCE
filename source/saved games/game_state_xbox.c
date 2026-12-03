@@ -271,6 +271,9 @@ boolean game_state_write_to_file(
 {
 	unsigned long bytes_written;
 	boolean result = FALSE;
+	/* port: the write's time, counted as a wait of the game's thread
+	(halo_wait.h) */
+	unsigned long long wait_begun = halo_wait_begun();
 
 	match_assert(
 		"c:\\halo\\SOURCE\\saved games\\game_state_xbox.c",
@@ -298,6 +301,7 @@ boolean game_state_write_to_file(
 			FALSE,
 			csprintf(temporary, "couldn't write saved game file (#%d)", GetLastError()));
 	}
+	halo_wait_ended(_halo_wait_disk, wait_begun);
 
 	return result;
 }

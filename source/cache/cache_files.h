@@ -172,6 +172,10 @@ boolean cache_files_precache_map_begin(
 
 void cache_file_promote_read(
 	short request_index);
+/* port: the read whose completion flag this is, done by the calling thread
+if the cache files' thread has not begun it (cache_files_windows.c) */
+void cache_file_read_now(
+	boolean volatile *completion_flag_reference);
 void cache_file_block_until_not_busy(
 	void);
 void cache_file_close(

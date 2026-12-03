@@ -140,5 +140,8 @@ short halo_stick_dead_range(short stick);
 middle button, R and F are held, and the wheel's notches since the last call
 (port/linux/src/xinput_sdl.c) */
 int halo_linux_debug_camera_input(int *middle, int *up, int *down, float *wheel);
+/* the waits of the game's thread that the Android app counts (the texture
+cache's and the sound cache's reads, a checkpoint's write) */
+#include "halo_wait.h"
 
 #endif
