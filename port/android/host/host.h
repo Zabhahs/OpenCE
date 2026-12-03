@@ -19,6 +19,8 @@ port/android/include/halo_android_abi.h for the guest contract.
 /* ---------- logging (logcat tag "halo") */
 
 void host_logf(int priority, const char *format, ...) __attribute__((format(printf, 2, 3)));
+/* when this build was made (host_main.c): its start line and a crash's say it */
+extern const char host_build_stamp[];
 #define HOST_LOG_INFO 4
 #define HOST_LOG_WARN 5
 #define HOST_LOG_ERROR 6

@@ -41,6 +41,9 @@ that runs here.
 #include <time.h>
 #include <unistd.h>
 
+/* (host.h) */
+const char host_build_stamp[] = __DATE__ " " __TIME__;
+
 void host_install_signal_handlers(void);
 
 /* ---------- logging and termination */
@@ -565,7 +568,7 @@ int main(int argc, char *argv[])
 	(void)argv;
 	/* (which build it is: a log that ends without a word from the game was
 	the system ending it for memory, and says here what it was running) */
-	host_logf(HOST_LOG_INFO, "Halo for Android starting (%s, built " __DATE__ " " __TIME__ ")",
+	host_logf(HOST_LOG_INFO, "Halo for Android starting (%s, built %s)",
 #if defined(__arm__)
 		"armeabi-v7a"
 #elif defined(__aarch64__)
@@ -573,7 +576,7 @@ int main(int argc, char *argv[])
 #else
 		"another ABI"
 #endif
-		);
+		, host_build_stamp);
 	host_install_signal_handlers();
 	if (host_native_thread_create(game_main, NULL, MAIN_STACK_SIZE) != 0)
 		host_fatal("cannot start the game thread");

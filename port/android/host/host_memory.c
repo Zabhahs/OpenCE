@@ -1062,7 +1062,7 @@ static void mark_written(uint64_t page)
 	mprotect((void *)(HALO_GUEST_WINDOW_BASE + page * PAGE), PAGE, PROT_READ | PROT_WRITE);
 }
 
-static struct sigaction previous_segv, previous_bus, previous_ill;
+static struct sigaction previous_segv, previous_bus, previous_ill, previous_abort, previous_fpe;
 
 #ifdef __arm__
 /* the 32-bit ARM host: the kernel's registers, and the guest's frame
@@ -1080,6 +1080,7 @@ static void report_crash(int signal_number, siginfo_t *information, void *contex
 		signal_number, information->si_code, information->si_addr, pc, lr, registers->arm_sp, registers->arm_cpsr);
 	if (pc >= host_image.base && pc < host_image.end)
 		host_logf(HOST_LOG_ERROR, "  in the guest image: addr2line -e halo_guest.elf 0x%x 0x%x", pc, lr);
+	host_logf(HOST_LOG_ERROR, "  the build of %s", host_build_stamp);
 	for (index = 0; index < 16; index += 4)
 		host_logf(HOST_LOG_ERROR, "  r%-2d %08lx %08lx %08lx %08lx", index, r[index], r[index + 1], r[index + 2],
 			r[index + 3]);
@@ -1109,6 +1110,7 @@ static void report_crash(int signal_number, siginfo_t *information, void *contex
 	if (pc >= host_image.base && pc < host_image.end)
 		host_logf(HOST_LOG_ERROR, "  in the guest image: addr2line -e halo_guest.elf 0x%llx 0x%llx",
 			(unsigned long long)pc, (unsigned long long)lr);
+	host_logf(HOST_LOG_ERROR, "  the build of %s", host_build_stamp);
 	for (index = 0; index < 31; index += 4)
 	{
 		host_logf(HOST_LOG_ERROR, "  x%-2d %016llx %016llx %016llx %016llx", index,
@@ -1525,6 +1527,16 @@ static void ill_handler(int signal_number, siginfo_t *information, void *context
 	chain(&previous_ill, signal_number, information, context);
 }
 
+/* an abort (the game's or a library's: a failed assertion, a heap found
+corrupt) and an arithmetic fault: said in the log with where, so that an
+app that ended itself is told from one the system ended for memory, which
+leaves no line */
+static void abort_handler(int signal_number, siginfo_t *information, void *context)
+{
+	report_crash(signal_number, information, context);
+	chain(signal_number == SIGFPE ? &previous_fpe : &previous_abort, signal_number, information, context);
+}
+
 void host_install_signal_handlers(void)
 {
 	struct sigaction action;
@@ -1538,6 +1550,9 @@ void host_install_signal_handlers(void)
 	sigaction(SIGBUS, &action, &previous_bus);
 	action.sa_sigaction = ill_handler;
 	sigaction(SIGILL, &action, &previous_ill);
+	action.sa_sigaction = abort_handler;
+	sigaction(SIGABRT, &action, &previous_abort);
+	sigaction(SIGFPE, &action, &previous_fpe);
 #ifdef __arm__
 	host_unaligned_initialize();
 #endif
