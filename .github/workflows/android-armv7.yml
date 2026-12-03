@@ -35,7 +35,7 @@ on:
         default: ""
 
 concurrency:
-  group: android-armv7-${{ github.ref }}-${{ inputs.abi || 'armeabi-v7a' }}-${{ inputs.config || 'both' }}
+  group: android-armv7-${{ github.ref }}-${{ inputs.abi || 'armeabi-v7a' }}-${{ inputs.config || 'both' }}-${{ inputs.guest_flags || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -48,6 +48,9 @@ env:
   CCACHE_MAXSIZE: 1G
   HALO_ABI: ${{ inputs.abi || 'armeabi-v7a' }}
   HALO_GUEST_FLAGS: ${{ inputs.guest_flags || '' }}
+  # The certificate of the key the armv7 branch's builds are signed with (a
+  # fingerprint, not a secret): the builds on a device are signed with it.
+  HALO_SIGNER: 9dcee9c00fae643bbdb9d41106c8e794a062600efa425563c364ed0f12ab7d9d
 
 jobs:
   android:
@@ -100,6 +103,12 @@ jobs:
       # signed with one key install over each other (adb install -r) and keep
       # the app's data, the game data among it. A cache can be dropped; the
       # ANDROID_KEYSTORE_BASE64 secret of build.yml is the lasting way.
+      # A cache belongs to the branch whose run made it: only runs on the armv7
+      # branch (a push, or started by hand with that branch chosen, which is
+      # how a variant with other flags is built for a device) sign with this
+      # key. A run on any other branch makes a key of its own, and its APK
+      # does not install over one of this branch's. GitHub drops a cache that
+      # no run has read for 7 days.
       - uses: actions/cache@v4
         with:
           path: ~/.android/debug.keystore
@@ -125,6 +134,14 @@ jobs:
       - name: What the APK holds
         run: |
           unzip -l dist/halo-android-$HALO_CONFIG/*.apk | grep -E "lib/|assets/halo_guest" || true
+          # the certificate it is signed with: it installs over the build on a
+          # device (adb install -r) only if that one has the same
+          apksigner="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner"
+          signer="$("$apksigner" verify --print-certs dist/halo-android-$HALO_CONFIG/*.apk | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' || true)"
+          echo "signer SHA-256: $signer"
+          if [ "$signer" != "$HALO_SIGNER" ]; then
+            echo "::warning::This APK is not signed with the armv7 branch's key ($HALO_SIGNER): it does not install over a build that is."
+          fi
           ls -l build/android/halo_guest.elf
           "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf -hlS build/android/halo_guest.elf | head -80
 
