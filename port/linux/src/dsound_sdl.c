@@ -251,6 +251,16 @@ static void mixer_lock_take(void)
 	__atomic_fetch_add(&mixer_wait_microseconds, (unsigned int)microseconds, __ATOMIC_RELAXED);
 	if (microseconds > __atomic_load_n(&mixer_wait_longest, __ATOMIC_RELAXED))
 		__atomic_store_n(&mixer_wait_longest, (unsigned int)microseconds, __ATOMIC_RELAXED);
+#ifdef HALO_ANDROID
+	/* (and with the game thread's other waits in the app's PERF line: the
+	kind is halo_wait.h's audio, the function the app's,
+	port/android/host/host_perf.c) */
+	{
+		void host_perf_guest_waited(unsigned int kind, unsigned int nanoseconds);
+
+		host_perf_guest_waited(4, microseconds > 4000000UL ? 4000000000U : (unsigned int)(microseconds * 1000UL));
+	}
+#endif
 }
 
 /* (the mixer's, with the lock: whether it gave the lock to another thread) */
