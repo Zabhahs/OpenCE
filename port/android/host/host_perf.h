@@ -44,6 +44,9 @@ enum
 	HOST_PERF_WAIT_DISK,
 	HOST_PERF_WAIT_PACING,
 	HOST_PERF_WAIT_TEXTURE,
+	/* (the host's own again: a first write to a page whose writes are watched,
+	which is a signal and an mprotect, on whichever thread wrote: host_memory.c) */
+	HOST_PERF_WAIT_WATCH,
 	HOST_PERF_WAITS
 };
 

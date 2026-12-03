@@ -1160,7 +1160,12 @@ static void segv_handler(int signal_number, siginfo_t *information, void *contex
 
 		if (page_protected[page] == 1)
 		{
+			/* (counted for the log's PERF line, waits watch: the time is the
+			handler's own, without the kernel's way in and out) */
+			uint64_t since = host_perf_stats() ? host_perf_now() : 0;
+
 			mark_written(page);
+			host_perf_waited(HOST_PERF_WAIT_WATCH, since ? host_perf_now() - since : 0);
 			return;
 		}
 		if (page_protected[page] == 2)
