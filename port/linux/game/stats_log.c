@@ -33,6 +33,9 @@ unsigned long system_milliseconds(void);
 call (port/linux/src/dsound_sdl.c) */
 void dsound_mixer_wait_statistics(unsigned long *count, unsigned long *microseconds, unsigned long *longest);
 void dsound_mixer_queue_statistics(unsigned long *deferred, unsigned long *faults, unsigned long *waiting);
+/* the draws given the default texture, the texture cache having no room for
+their bitmap (source/cache/xbox_texture_cache.c) */
+extern unsigned long texture_cache_default_count;
 
 /* the window a line covers: a second of frames */
 #define STATS_LOG_MILLISECONDS 1000
@@ -133,16 +136,17 @@ void stats_log_tick(void)
 		/* (the sound calls' waits for the mixer in this second: how long a
 		frame, how many a frame and the longest; and the calls' queue: how
 		often, since the start, a call was held back by a full queue or the
-		mixer met what it should not, and the commands not yet taken) */
+		mixer met what it should not, and the commands not yet taken; and
+		the draws, since the start, that the texture cache had no room for) */
 		dsound_mixer_wait_statistics(&waits, &wait_microseconds, &wait_longest);
 		dsound_mixer_queue_statistics(&queue_deferred, &queue_faults, &queue_waiting);
 		platform_log("STATS fps=%.1f mode=%s map=%s gpu=\"%s\" res=%dx%d sound_wait_ms=%.2f sound_waits=%.1f "
-			"sound_wait_max_ms=%.1f sound_queue=%lu/%lu/%lu",
+			"sound_wait_max_ms=%.1f sound_queue=%lu/%lu/%lu texture_default=%lu",
 			stats_log_fps(elapsed, frames), stats_log_mode(), stats_log_map(),
 			stats_log_renderer, (int)(bounds.x1 - bounds.x0), (int)(bounds.y1 - bounds.y0),
 			frames ? (float)wait_microseconds / 1000.0f / (float)frames : 0.0f,
 			frames ? (float)waits / (float)frames : 0.0f, (float)wait_longest / 1000.0f,
-			queue_deferred, queue_faults, queue_waiting);
+			queue_deferred, queue_faults, queue_waiting, texture_cache_default_count);
 	}
 	window_start = now;
 	frames = 0;

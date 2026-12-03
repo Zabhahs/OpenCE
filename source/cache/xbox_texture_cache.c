@@ -347,6 +347,9 @@ static struct xbox_texture_cache_globals xbox_texture_cache_globals;
 struct texture_cache_debug_options texture_cache_debug_options = {0};
 boolean debug_texture_cache = FALSE;
 static unsigned long texture_cache_last_failure_time = 0;
+/* port: the draws given the default texture because the cache had no room for
+their bitmap (_texture_cache_bitmap_get_hardware_format) */
+unsigned long texture_cache_default_count = 0;
 
 /* ---------- public code */
 
@@ -1147,6 +1150,20 @@ void *_texture_cache_bitmap_get_hardware_format(
 
 	if (block && !hardware_format)
 	{
+		/* port: counted for the log's STATS line (port/linux/game/stats_log.c),
+		and named in the app's log: the default texture is red and green
+		stripes with no blue, which a bitmap drawn with it shows as wrong
+		colors for as long as the cache has no room */
+		texture_cache_default_count++;
+		if (system_milliseconds() - texture_cache_last_failure_time > 10000)
+		{
+			/* (the port's, port/linux/src/sdl_platform.c) */
+			extern void platform_log(char const *format, ...);
+
+			platform_log("textures: no room in the texture cache for %s (%ld bytes): drawn as the default texture, "
+				"%lu such draws so far",
+				tag_get_name(bitmap->tag_index), (long)bitmap->pixels_size, texture_cache_default_count);
+		}
 		if (system_milliseconds() - texture_cache_last_failure_time > 10000)
 		{
 			/* (port: chatter, shown as config.toml's game.console_log says) */

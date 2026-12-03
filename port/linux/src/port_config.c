@@ -1352,6 +1352,10 @@ static const struct config_setting config_settings[] =
 		"Log texture uploads." },
 	{ "debug.texture_no_cache", _config_boolean, "false", "HALO_TEXTURE_NO_CACHE", _environment_set_is_true, _platform_all,
 		"Upload textures again every time they are used." },
+	{ "debug.texture_max_level", _config_integer, "-1", "HALO_TEXTURE_MAX_LEVEL", _environment_value, _platform_all,
+		"Draw from no smaller level of a map's textures than this one (0 the\n"
+		"first only, which shimmers far away); -1 from all of them. To see\n"
+		"whether wrong colors come from a texture's smaller levels." },
 	{ "display.gl_thread", _config_boolean, ANDROID_32BIT_DEFAULT, NULL, _environment_value, _platform_android,
 		"Run the GPU driver on a thread of its own: the game's OpenGL ES calls\n"
 		"are queued for it, so the driver's work is on another processor core\n"

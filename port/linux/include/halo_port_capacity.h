@@ -44,9 +44,17 @@ is drawn as the default one ("YOU GOT STABBED" in debug.txt; Elite_Alpha_Siege
 did at 22 MB), and a frame of bigass_v3 draws more than 64 MB (DamnationCE's
 measurement). The desktop builds' cache is 256 MB, half their 512 MB memory
 window (port/linux/src/platform.h), whose pages are backed as they are used.
-Android's window is 128 MB, as the web build's, and its cache the Xbox's. */
+Android's window is 128 MB, as the web build's, and its cache the Xbox's.
 
-#if defined(HALO_ARM64_GUEST) || defined(HALO_WEB)
+A build can be given another size, to compare on a device (the Android
+builds' HALO_GUEST_FLAGS, as -DHALO_PORT_TEXTURE_CACHE_PAGE_COUNT=0x900 for
+36 MB): the cache's memory is only backed as it is used, but what stays in
+it stays in the device's memory, and the window holds the sound cache and
+the maps' vertices too. */
+
+#if defined(HALO_PORT_TEXTURE_CACHE_PAGE_COUNT)
+/* (given to the compiler) */
+#elif defined(HALO_ARM64_GUEST) || defined(HALO_WEB)
 #define HALO_PORT_TEXTURE_CACHE_PAGE_COUNT 0x580 /* (0x580) */
 #else
 #define HALO_PORT_TEXTURE_CACHE_PAGE_COUNT 0x4000 /* (0x580) */

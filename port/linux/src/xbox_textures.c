@@ -929,6 +929,18 @@ void halo_custom_edition_texels_forget(void)
 }
 
 
+/* the last of a texture's levels that is drawn from: its last, or an earlier
+one under config.toml's debug.texture_max_level (to see whether a fault in
+what is drawn comes from the smaller levels: 0 draws from the first only) */
+static GLint texture_last_level(unsigned long levels)
+{
+	static long limit = -2;
+
+	if (limit == -2)
+		limit = config_integer("debug.texture_max_level");
+	return limit >= 0 && (unsigned long)limit < levels - 1 ? (GLint)limit : (GLint)levels - 1;
+}
+
 static void upload(GLuint texture, GLenum target, const struct xgpu_texture_description *description,
 	const unsigned char *base, const D3DCOLOR *palette, unsigned char channel_order)
 {
@@ -1010,7 +1022,7 @@ static void upload(GLuint texture, GLenum target, const struct xgpu_texture_desc
 #endif
 	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 	glTexParameteri(target, GL_TEXTURE_BASE_LEVEL, 0);
-	glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, (GLint)description->levels - 1);
+	glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, texture_last_level(description->levels));
 	for (face = 0; face < face_count; face++)
 	{
 		GLenum image_target = description->cube_map ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + face : target;
