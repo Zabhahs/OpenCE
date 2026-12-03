@@ -14,6 +14,10 @@ pixels per unit of the 480 lines, into an 8-bit atlas; the GL texture the
 game's placeholder bitmap stands for (xbox_textures.c) is the atlas, its new
 rows uploaded when the placeholder is bound. A change of the display's
 scale (a window made fullscreen) or a full atlas starts it over.
+
+The GL texture has the one channel the atlas has, sampled as the white
+texels with the glyph's coverage for alpha that the maps' fonts are (WebGL
+2, which cannot sample one channel as another, gets those texels made).
 */
 
 #include "text_hires.h"
@@ -111,10 +115,17 @@ static void atlas_reset(float scale)
 	/* (text batched from the glyphs there drawn first) */
 	if (reset_hook && atlas)
 		reset_hook();
+	/* (only the rows glyphs were packed into are written, here too: the rest
+	of its 4 MB, clear since it was allocated, is memory the process never
+	touches, and so never has) */
 	if (!atlas)
-		atlas = malloc(ATLAS_SIZE * ATLAS_SIZE);
-	if (atlas)
-		memset(atlas, 0, ATLAS_SIZE * ATLAS_SIZE);
+		atlas = calloc(ATLAS_SIZE, ATLAS_SIZE);
+	else
+	{
+		int rows = pack_y + pack_row_height;
+
+		memset(atlas, 0, (size_t)(rows < ATLAS_SIZE ? rows : ATLAS_SIZE) * ATLAS_SIZE);
+	}
 	for (index = 0; index < GLYPH_CACHE_SIZE; index++)
 		glyphs[index].font = -1;
 	atlas_scale = scale;
@@ -313,11 +324,34 @@ unsigned int text_hires_atlas_texture(unsigned long data)
 		glBindTexture(GL_TEXTURE_2D, atlas_texture);
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+#ifdef HALO_WEB
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, ATLAS_SIZE, ATLAS_SIZE, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+#else
+		/* (white, the glyph's coverage its alpha, as the maps' fonts are: the
+		atlas's one channel, sampled as those four, in a quarter of the
+		memory) */
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_ONE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, GL_ONE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_ONE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_RED);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, ATLAS_SIZE, ATLAS_SIZE, 0, GL_RED, GL_UNSIGNED_BYTE, NULL);
+#endif
 		xgpu_gl_state_invalidate();
 		dirty_top = 0;
 		dirty_bottom = ATLAS_SIZE;
 	}
+#ifndef HALO_WEB
+	if (dirty_top < dirty_bottom)
+	{
+		glBindTexture(GL_TEXTURE_2D, atlas_texture);
+		glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, dirty_top, ATLAS_SIZE, (GLsizei)(dirty_bottom - dirty_top),
+			GL_RED, GL_UNSIGNED_BYTE, atlas + (long)dirty_top * ATLAS_SIZE);
+		xgpu_gl_state_invalidate();
+		dirty_top = ATLAS_SIZE;
+		dirty_bottom = 0;
+	}
+#else
 	if (dirty_top < dirty_bottom)
 	{
 		/* (white, the glyph's coverage its alpha, as the maps' fonts are) */
@@ -343,5 +377,6 @@ unsigned int text_hires_atlas_texture(unsigned long data)
 			dirty_bottom = 0;
 		}
 	}
+#endif
 	return atlas_texture;
 }

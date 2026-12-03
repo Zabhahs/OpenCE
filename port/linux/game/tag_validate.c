@@ -219,6 +219,13 @@ static struct
 /* a bit for each byte of the tag cache that a tag's root, block or data
 holds */
 static unsigned long tag_validate_claims[CLAIM_WORDS];
+/* how many of the claims' words, from the first, may have a bit set. The
+rest have been clear since the program started and are never written, not
+even cleared: memory never written is not the process's, and clearing all
+2.9 MB of the claims for each map made it so, where a map's tags and bsp
+reach only part of the way up the largest tag cache. (The claims are kept
+while the map is loaded: each bsp's checks ask them about the tags.) */
+static unsigned long tag_validate_claim_words;
 
 static char const tag_validate_empty_name[] = "";
 
@@ -377,6 +384,8 @@ static boolean claim(
 		return TRUE;
 	if (first > tag_validate_globals.tag_cache_size || size > tag_validate_globals.tag_cache_size - first)
 		return FALSE;
+	if ((end + CLAIM_BITS - 1) / CLAIM_BITS > tag_validate_claim_words)
+		tag_validate_claim_words = (end + CLAIM_BITS - 1) / CLAIM_BITS;
 
 	/* (whole words where they can be) */
 	bit = first;
@@ -416,6 +425,9 @@ static void unclaim(
 
 	if (first > tag_validate_globals.tag_cache_size || size > tag_validate_globals.tag_cache_size - first)
 		return;
+	/* (no bit is set past the words that may have one: tag_validate_claim_words) */
+	if (end > tag_validate_claim_words * CLAIM_BITS)
+		end = tag_validate_claim_words * CLAIM_BITS;
 	for (bit = first; bit < end; )
 	{
 		if (bit % CLAIM_BITS == 0 && end - bit >= CLAIM_BITS)
@@ -1557,7 +1569,8 @@ static void validation_begin(
 	tag_validate_globals.tag_cache_size = tag_cache_size;
 	tag_validate_globals.custom_edition = custom_edition;
 	snprintf(tag_validate_globals.map_name, sizeof(tag_validate_globals.map_name), "%s", map_name);
-	memset(tag_validate_claims, 0, sizeof(tag_validate_claims));
+	memset(tag_validate_claims, 0, tag_validate_claim_words * sizeof(tag_validate_claims[0]));
+	tag_validate_claim_words = 0;
 	validation_new(validation, tag_header, (unsigned long)tag_data_size);
 
 	return;

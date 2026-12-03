@@ -8,7 +8,9 @@ Lock, Format and Size - over texels in guest memory. Power-of-two textures
 are swizzled (Morton order, one level after another); textures with a Size
 field are linear, with a pitch, and are addressed with texel coordinates.
 DXT textures are stored as plain 4x4 blocks. Everything except DXT is
-converted to 32-bit BGRA on upload.
+converted to 32-bit BGRA on upload, or, on Android, uploaded as it is where
+GL has its format and samples from it what the conversion gives (narrow
+texels, below).
 
 A cached texture stays valid until any page it was read from is written;
 memory_watch.c detects that by write-protecting the pages.
@@ -420,6 +422,147 @@ static BOOL decode_level(const struct xgpu_texture_description *description, uns
 					const unsigned char *texel = source + (x_offsets[x] | y_offset) * information.bytes;
 
 					destination[(z * height + y) * width + x] = convert_texel(information.kind, texel, palette, x, texel);
+				}
+			}
+		}
+		free(x_offsets);
+	}
+	return TRUE;
+}
+
+/* ---------- narrow texels
+
+Textures of 8 bits of luminance or alpha (or both, in 8 bits or 16) and of 4
+bits a channel are uploaded in GL's format of those bits, a quarter or half
+of the 32 bits a texel they were converted to, and sampled as the converted
+texels were: each channel from the stored one that holds it, or as one
+(narrow_format's channels, set as the texture's swizzle).
+Only where every value sampled is the one the conversion gave. 8 bits are
+themselves. 4 bits are a count of fifteenths to GL, and repeated to 8 bits
+(convert_texel's expand4, 17 times) the same count of 255ths 17 at a time:
+the same number. 5 and 6 bits are not: GL takes them as 31sts and 63rds,
+and their top bits repeated below them (expand5, expand6) are another 255th
+for 4 of the 32 values and 10 of the 64 (3 of 31 is 24.7 of 255, drawn as 25;
+its bits repeated are 24), so R5G6B5 and A1R5G5B5 stay converted. P8 does
+too: its texels are its palette's colors, which GL filters, not the indices.
+Android's alone, which is short of memory: WebGL 2 has no swizzle, and the
+desktop builds read their textures back as they are stored (texture_dump). */
+
+struct narrow_format
+{
+	GLenum internal_format, format, type;
+	/* per texel, as uploaded */
+	unsigned char bytes;
+	/* the stored channel (or one) that red, green, blue and alpha are
+	sampled from */
+	GLint channels[4];
+};
+
+/* whether a texture's texels are uploaded as they are, and how */
+static BOOL narrow_format(const struct xgpu_texture_description *description, struct narrow_format *narrow)
+{
+#if defined(HALO_GLES) && !defined(HALO_WEB)
+	static const struct narrow_format luminance =
+		{ GL_R8, GL_RED, GL_UNSIGNED_BYTE, 1, { GL_RED, GL_RED, GL_RED, GL_ONE } };
+	static const struct narrow_format alpha =
+		{ GL_R8, GL_RED, GL_UNSIGNED_BYTE, 1, { GL_ONE, GL_ONE, GL_ONE, GL_RED } };
+	static const struct narrow_format alpha_luminance =
+		{ GL_R8, GL_RED, GL_UNSIGNED_BYTE, 1, { GL_RED, GL_RED, GL_RED, GL_RED } };
+	static const struct narrow_format luminance_and_alpha =
+		{ GL_RG8, GL_RG, GL_UNSIGNED_BYTE, 2, { GL_RED, GL_RED, GL_RED, GL_GREEN } };
+	static const struct narrow_format four_bits =
+		{ GL_RGBA4, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, 2, { GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA } };
+	struct format_information information = format_information(description->format);
+
+	memset(narrow, 0, sizeof(*narrow));
+	/* (a linear texture's rows that hold fewer texels than its width end in
+	clear texels, their alpha clear too, which a format without alpha has
+	not: decode_level) */
+	if (description->linear && description->pitch / information.bytes < description->width)
+		return FALSE;
+	switch (information.kind)
+	{
+	case _texel_l8: *narrow = luminance; return TRUE;
+	case _texel_a8: *narrow = alpha; return TRUE;
+	case _texel_al8: *narrow = alpha_luminance; return TRUE;
+	case _texel_a8l8: *narrow = luminance_and_alpha; return TRUE;
+	case _texel_a4r4g4b4: *narrow = four_bits; return TRUE;
+	default: return FALSE;
+	}
+#else
+	(void)description;
+	memset(narrow, 0, sizeof(*narrow));
+	return FALSE;
+#endif
+}
+
+/* A4R4G4B4's 16 bits as GL's RGBA4 has them: alpha last */
+static unsigned short narrow_a4r4g4b4(unsigned long texel)
+{
+	return (unsigned short)(((texel << 4) | (texel >> 12)) & 0xffff);
+}
+
+/* a texel as GL takes it: its bytes, luminance before alpha, or A4R4G4B4's
+16 bits */
+static void narrow_texel(unsigned char kind, const unsigned char *source, void *destination, unsigned long index)
+{
+	switch (kind)
+	{
+	case _texel_a4r4g4b4:
+		((unsigned short *)destination)[index] = narrow_a4r4g4b4(TEXEL16(source));
+		break;
+	case _texel_a8l8:
+		((unsigned char *)destination)[index * 2] = source[0];
+		((unsigned char *)destination)[index * 2 + 1] = source[1];
+		break;
+	default:
+		((unsigned char *)destination)[index] = source[0];
+		break;
+	}
+}
+
+/* one level (or 3D slice set) of a texture uploaded as it is, its texels
+where decode_level puts them; FALSE when out of memory */
+static BOOL decode_level_narrow(const struct xgpu_texture_description *description, unsigned long level,
+	const unsigned char *source, void *destination)
+{
+	struct format_information information = format_information(description->format);
+	unsigned long width = level_dimension(description->width, level);
+	unsigned long height = level_dimension(description->height, level);
+	unsigned long depth = level_dimension(description->depth, level);
+	unsigned long x, y, z;
+
+	if (description->linear)
+	{
+		for (y = 0; y < height; y++)
+		{
+			const unsigned char *row = source + y * description->pitch;
+
+			for (x = 0; x < width; x++)
+				narrow_texel(information.kind, row + x * information.bytes, destination, y * width + x);
+		}
+		return TRUE;
+	}
+	{
+		struct swizzle_masks masks = swizzle_masks(width, height, depth);
+		unsigned long *x_offsets = malloc(width * sizeof(unsigned long));
+
+		if (!x_offsets)
+			return FALSE;
+		for (x = 0; x < width; x++)
+			x_offsets[x] = spread(masks.x, x);
+		for (z = 0; z < depth; z++)
+		{
+			unsigned long z_offset = spread(masks.z, z);
+
+			for (y = 0; y < height; y++)
+			{
+				unsigned long y_offset = spread(masks.y, y) | z_offset;
+
+				for (x = 0; x < width; x++)
+				{
+					narrow_texel(information.kind, source + (x_offsets[x] | y_offset) * information.bytes,
+						destination, (z * height + y) * width + x);
 				}
 			}
 		}
@@ -929,6 +1072,73 @@ void halo_custom_edition_texels_forget(void)
 }
 
 
+/* how a texture's texels are given to GL */
+enum
+{
+	/* 32 bits a texel: converted, or a DXT texture's decoded */
+	_upload_converted,
+	/* as they are (narrow_format) */
+	_upload_narrow,
+	/* a DXT texture's blocks as they are */
+	_upload_compressed,
+	/* DXT1's blocks as ASTC's (dxt1_astc_block) */
+	_upload_astc,
+};
+
+static int upload_form(GLenum target, const struct xgpu_texture_description *description,
+	unsigned char channel_order, struct narrow_format *narrow)
+{
+	BOOL decode_compressed = FALSE;
+
+	if (!description->compressed)
+		return narrow_format(description, narrow) ? _upload_narrow : _upload_converted;
+	memset(narrow, 0, sizeof(*narrow));
+#ifdef HALO_GLES
+	decode_compressed = !xgpu_capabilities.s3tc;
+#endif
+#ifdef HALO_ANDROID
+	/* (DXT1 as ASTC 4x4, its bits moved instead of decoded: dxt1_astc_block) */
+	if (decode_compressed && format_information(description->format).kind == _texel_dxt1 &&
+		target != GL_TEXTURE_3D && xgpu_capabilities.astc && config_boolean("display.dxt1_astc"))
+	{
+		return _upload_astc;
+	}
+#endif
+#ifdef HALO_WEB
+	/* WebGL's S3TC takes 2D textures whose sides are multiples of 4; and a
+	texture whose channels are where Halo PC keeps them is decoded, to put
+	them in order (WebGL 2 has no texture swizzle) */
+	decode_compressed |= target == GL_TEXTURE_3D || (description->width & 3) || (description->height & 3) ||
+		channel_order != _custom_edition_channels_xbox;
+#else
+	(void)target;
+	(void)channel_order;
+#endif
+	return decode_compressed ? _upload_converted : _upload_compressed;
+}
+
+/* the bytes GL has of a texture uploaded in a form: its levels' texels (what
+a driver adds to them is its own) */
+static unsigned long upload_form_bytes(const struct xgpu_texture_description *description, int form,
+	const struct narrow_format *narrow)
+{
+	unsigned long block_bytes = form == _upload_astc ? 16 : format_information(description->format).bytes;
+	unsigned long bytes = 0, level;
+
+	for (level = 0; level < description->levels; level++)
+	{
+		unsigned long width = level_dimension(description->width, level);
+		unsigned long height = level_dimension(description->height, level);
+		unsigned long depth = level_dimension(description->depth, level);
+
+		if (form == _upload_compressed || form == _upload_astc)
+			bytes += ((width + 3) / 4) * ((height + 3) / 4) * block_bytes * depth;
+		else
+			bytes += width * height * depth * (form == _upload_narrow ? narrow->bytes : 4);
+	}
+	return description->cube_map ? bytes * 6 : bytes;
+}
+
 static void upload(GLuint texture, GLenum target, const struct xgpu_texture_description *description,
 	const unsigned char *base, const D3DCOLOR *palette, unsigned char channel_order)
 {
@@ -936,39 +1146,17 @@ static void upload(GLuint texture, GLenum target, const struct xgpu_texture_desc
 	unsigned long face_count = description->cube_map ? 6 : 1;
 	unsigned long face_size = xgpu_texture_face_size(description);
 	unsigned long largest = description->width * description->height * description->depth;
-	BOOL decode_compressed = FALSE;
-	unsigned long *converted;
+	struct narrow_format narrow;
+	int form = upload_form(target, description, channel_order, &narrow);
+	unsigned long *converted = NULL;
 	unsigned char *astc = NULL;
 	unsigned long face, level;
 
-#ifdef HALO_GLES
-	decode_compressed = description->compressed && !xgpu_capabilities.s3tc;
-#endif
-#ifdef HALO_ANDROID
-	/* (DXT1 as ASTC 4x4, its bits moved instead of decoded: dxt1_astc_block) */
-	if (decode_compressed && information.kind == _texel_dxt1 && target != GL_TEXTURE_3D &&
-		xgpu_capabilities.astc && config_boolean("display.dxt1_astc"))
-	{
+	if (form == _upload_astc)
 		astc = malloc(((description->width + 3) / 4) * ((description->height + 3) / 4) * 16);
-		if (!astc)
-		{
-			platform_log("textures: no memory to convert a %lux%lux%lu texture; it is not drawn",
-				description->width, description->height, description->depth);
-			return;
-		}
-		decode_compressed = FALSE;
-	}
-#endif
-#ifdef HALO_WEB
-	/* WebGL's S3TC takes 2D textures whose sides are multiples of 4; and a
-	texture whose channels are where Halo PC keeps them is decoded, to put
-	them in order (WebGL 2 has no texture swizzle) */
-	decode_compressed |= description->compressed &&
-		(target == GL_TEXTURE_3D || (description->width & 3) || (description->height & 3) ||
-			channel_order != _custom_edition_channels_xbox);
-#endif
-	converted = description->compressed && !decode_compressed ? NULL : malloc(largest * sizeof(unsigned long));
-	if (!converted && !(description->compressed && !decode_compressed))
+	else if (form != _upload_compressed)
+		converted = malloc(largest * (form == _upload_narrow ? narrow.bytes : sizeof(unsigned long)));
+	if (!converted && !astc && form != _upload_compressed)
 	{
 		platform_log("textures: no memory to convert a %lux%lux%lu texture; it is not drawn",
 			description->width, description->height, description->depth);
@@ -985,10 +1173,13 @@ static void upload(GLuint texture, GLenum target, const struct xgpu_texture_desc
 	{
 		GLint channels[4] = { GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA };
 
+		/* (texels uploaded as they are: the channels theirs are sampled as) */
+		if (form == _upload_narrow)
+			memcpy(channels, narrow.channels, sizeof(channels));
 #ifdef HALO_GLES
 		/* converted texels are BGRA in memory (32-bit ARGB words); ES takes
 		RGBA */
-		if (converted)
+		else if (converted)
 		{
 			channels[0] = GL_BLUE;
 			channels[2] = GL_RED;
@@ -1030,7 +1221,7 @@ static void upload(GLuint texture, GLenum target, const struct xgpu_texture_desc
 					(GLsizei)(((width + 3) / 4) * ((height + 3) / 4) * 16), astc);
 #endif
 			}
-			else if (description->compressed && !decode_compressed)
+			else if (form == _upload_compressed)
 			{
 				if (target == GL_TEXTURE_3D)
 					glCompressedTexImage3D(image_target, (GLint)level, compressed_format(information.kind), width, height, depth, 0,
@@ -1039,10 +1230,26 @@ static void upload(GLuint texture, GLenum target, const struct xgpu_texture_desc
 					glCompressedTexImage2D(image_target, (GLint)level, compressed_format(information.kind), width, height, 0,
 						(GLsizei)level_bytes(description, level), source);
 			}
+			else if (form == _upload_narrow)
+			{
+				if (!decode_level_narrow(description, level, source, converted))
+				{
+					platform_log("textures: no memory to convert a %lux%lux%lu texture; it is not drawn",
+						description->width, description->height, description->depth);
+					free(converted);
+					return;
+				}
+				if (target == GL_TEXTURE_3D)
+					glTexImage3D(image_target, (GLint)level, (GLint)narrow.internal_format, width, height, depth, 0,
+						narrow.format, narrow.type, converted);
+				else
+					glTexImage2D(image_target, (GLint)level, (GLint)narrow.internal_format, width, height, 0,
+						narrow.format, narrow.type, converted);
+			}
 			else
 			{
 #ifdef HALO_GLES
-				if (decode_compressed)
+				if (description->compressed)
 					dxt_decode_level(information.kind, source, (unsigned long)width, (unsigned long)height,
 						(unsigned long)depth, converted);
 				else
@@ -1257,6 +1464,9 @@ struct texture_entry
 	GLuint hud_upscale;
 	unsigned long hud_upscale_levels;
 	BOOL hud_upscale_checked;
+	/* whether its texels have been uploaded (one drawn only as its high-res
+	texture has none of its own in GL: xgpu_memory_log) */
+	BOOL uploaded;
 	/* the newest generation of its pages (memory_watch_generation) as of the
 	memory watch serial read before it was found: the same while no watched
 	page has been written since (0: never found) */
@@ -1657,6 +1867,7 @@ GLuint xgpu_texture_get(const DWORD *resource, const D3DCOLOR *palette, GLenum *
 			}
 			upload(entry->texture, entry->target, &entry->description, (const unsigned char *)entry->address, palette,
 				custom_edition_texels_order(entry->address));
+			entry->uploaded = TRUE;
 			xgpu_statistics_texture_upload(entry->size);
 		}
 	}
@@ -1737,4 +1948,91 @@ void xgpu_texture_cache_begin_frame(void)
 			}
 		}
 	}
+}
+
+/* every texture let go, as the sweep above lets go of one not drawn (the
+game's texture_cache_flush, as a map is unloaded: source/cache/
+xbox_texture_cache.c): a map's are not kept beside the next map's for the
+half minute until the sweeps find them. Nothing else has their names: each
+draw asks for its textures again (bind_textures, d3d8_gl.c), and one still
+drawn is uploaded again from its texels. */
+void xgpu_texture_cache_flush(void)
+{
+	unsigned long index;
+	BOOL dropped = FALSE;
+
+	for (index = 0; index < TEXTURE_BUCKET_COUNT; index++)
+	{
+		while (texture_buckets[index])
+		{
+			struct texture_entry *entry = texture_buckets[index];
+
+			texture_buckets[index] = entry->next;
+			glDeleteTextures(1, &entry->texture);
+			if (entry->hud_upscale)
+				glDeleteTextures(1, &entry->hud_upscale);
+			free(entry);
+			dropped = TRUE;
+		}
+	}
+	if (dropped)
+	{
+		xgpu_gl_state_invalidate();
+		texture_drop_serial++;
+	}
+}
+
+/* ---------- memory in use */
+
+/* hud_hires.c: the bytes GL has of the high-res HUD's textures, and of an
+RGBA texture of a size with all its mip levels */
+unsigned long hud_hires_memory(void);
+unsigned long hud_hires_mipmapped_bytes(unsigned long width, unsigned long height);
+
+/* a line in the log as a map's tags are loaded and as they are unloaded
+(scenario_tags_load and scenario_tags_unload, source/cache/cache_files.c),
+so that a run's log says what each level took: the process's resident and
+swapped memory as Linux and Android give them (0 where there is no /proc),
+the textures here with the bytes GL has of them, and the high-res HUD's
+(hud_hires.c's, and the sheets upscaled for the textures here) */
+void xgpu_memory_log(const char *map_name, const char *event)
+{
+	unsigned long resident = 0, swapped = 0, count = 0, bytes = 0, hud_bytes = hud_hires_memory();
+	unsigned long index;
+	FILE *status = fopen("/proc/self/status", "r");
+
+	if (status)
+	{
+		char line[128];
+
+		while (fgets(line, sizeof(line), status))
+		{
+			if (!strncmp(line, "VmRSS:", 6))
+				resident = strtoul(line + 6, NULL, 10);
+			else if (!strncmp(line, "VmSwap:", 7))
+				swapped = strtoul(line + 7, NULL, 10);
+		}
+		fclose(status);
+	}
+	for (index = 0; index < TEXTURE_BUCKET_COUNT; index++)
+	{
+		const struct texture_entry *entry;
+
+		for (entry = texture_buckets[index]; entry; entry = entry->next)
+		{
+			count++;
+			if (entry->uploaded)
+			{
+				struct narrow_format narrow;
+				int form = upload_form(entry->target, &entry->description,
+					custom_edition_texels_order(entry->address), &narrow);
+
+				bytes += upload_form_bytes(&entry->description, form, &narrow);
+			}
+			if (entry->hud_upscale)
+				hud_bytes += hud_hires_mipmapped_bytes(entry->description.width * 4, entry->description.height * 4);
+		}
+	}
+	platform_log("MEMORY map=%s event=%s rss_kb=%lu swap_kb=%lu textures=%lu/%lu hud_kb=%lu",
+		map_name, event, resident, swapped, count, bytes / 1024, hud_bytes / 1024);
 }
