@@ -193,6 +193,10 @@ struct sdl_stream
 	how many of them it has played out or dropped, which the game's thread
 	reads to complete them (voice_done_publish) */
 	unsigned int packets_taken, packets_done;
+	/* with the queue: the game's number of the stream, greater the later it
+	was made, by which the mixer keeps its voices newest first
+	(mixer_queue_apply) */
+	unsigned long made;
 	double current_step;
 	float current_doppler;
 	float target_left, target_right, target_room;
@@ -298,6 +302,8 @@ struct sdl_buffer
 	unsigned long frames, loop_start, loop_end;
 	double position, rate;
 	float volume, current_volume;
+	/* with the queue: the game's number of the buffer, as a stream's */
+	unsigned long made;
 };
 
 static struct sdl_buffer *buffers;
@@ -2179,8 +2185,11 @@ A ring with no room loses nothing. What a command would have said stays
 with the game (a flag, a count or the value itself), and the next call or
 commit that finds room sends it, in the order the mixer needs it
 (queued_stream_emit, mixer_queue.deferred counts it); what was held back
-may then go as one command where the calls were several. Until then the
-mixer plays on with what it has. That takes a mixer that has not run for
+may then go as one command where the calls were several, and a stream's
+first command after that of a stream made later: the mixer keeps its voices
+and its buffers in the order the game made them (made), as they were under
+the lock, in whatever order it hears of them. Until then the mixer plays on
+with what it has. That takes a mixer that has not run for
 MIXER_QUEUE_COMMANDS commands: one that is not running at all (a browser's
 before the page is clicked) leaves the game running, and takes everything
 when it starts.
@@ -2421,6 +2430,9 @@ static struct
 /* the game's callbacks are running (DirectSoundDoWork's, a flush's): a
 stream one of them releases stays in the list until they are over */
 static unsigned long queue_completing;
+/* the streams and the buffers the game has made, counted: each one's number
+(made) */
+static unsigned long queue_made;
 
 /* (the game's) the next command, to fill in, or NULL with the ring full;
 the mixer sees it once it is published */
@@ -2537,8 +2549,12 @@ static void mixer_queue_apply(const struct mixer_command *command)
 		environment_serial = command->data.environment.serial;
 		break;
 	case MIXER_COMMAND_STREAM_ADD:
-		stream->next = streams;
-		streams = stream;
+		/* (newest first, as the lock left them: at the head, but for one
+		held back whose command comes after a later stream's) */
+		for (link = &streams; *link && (*link)->made > stream->made; link = &(*link)->next)
+			;
+		stream->next = *link;
+		*link = stream;
 		break;
 	case MIXER_COMMAND_STREAM_PARAMETERS:
 		VOICE_PARAMETERS_COPY(stream, &command->data.parameters);
@@ -2594,8 +2610,11 @@ static void mixer_queue_apply(const struct mixer_command *command)
 		mixer_queue_release(stream);
 		break;
 	case MIXER_COMMAND_BUFFER_ADD:
-		buffer->next = buffers;
-		buffers = buffer;
+		for (buffer_link = &buffers; *buffer_link && (*buffer_link)->made > buffer->made;
+			buffer_link = &(*buffer_link)->next)
+			;
+		buffer->next = *buffer_link;
+		*buffer_link = buffer;
 		break;
 	case MIXER_COMMAND_BUFFER_CHANGE:
 		if (change->flags & BUFFER_CHANGE_DATA)
@@ -3973,6 +3992,7 @@ HRESULT WINAPI IDirectSound_CreateSoundStream(LPDIRECTSOUND sound, LPCDSSTREAMDE
 		here the game sets what it wants of it, and the mixer the voice) */
 		VOICE_PARAMETERS_COPY(&queued->wanted, stream);
 		queued->given = queued->wanted;
+		stream->made = ++queue_made;
 		queued->add_pending = TRUE;
 		queued->next = queued_streams;
 		queued_streams = queued;
@@ -4238,6 +4258,7 @@ HRESULT WINAPI DirectSoundCreateBuffer(LPCDSBUFFERDESC description, LPDIRECTSOUN
 	buffer->volume = (float)config_real("audio.effects_volume");
 	if (queued)
 	{
+		buffer->made = ++queue_made;
 		queued->add_pending = TRUE;
 		queued->next = queued_buffers;
 		queued_buffers = queued;

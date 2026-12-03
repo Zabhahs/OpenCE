@@ -16,15 +16,18 @@ the moments each case needs.
     cannot fail proves nothing.
   - no call waits: with the mixer's lock held by a thread that never lets go and no mixer running, 10000 calls
     each return within HELD_BOUND microseconds, none of them counted as a wait
-    (dsound_mixer_wait_statistics), the ring full for most of them. Then the mixer starts, and every packet
-    held back plays and is given back once. The same calls under debug.mixer_lock must be seen to wait (the
-    negative control).
+    (dsound_mixer_wait_statistics), the ring full for most of them. Then the mixer starts (an app back from
+    the background): every packet held back plays and is given back once, and the mixer's voices and buffers
+    are the game's, in the order the game made them, though it heard of them in another. The same calls under
+    debug.mixer_lock must be seen to wait (the negative control).
   - two threads: the script on one thread and the mixer on another, under -fsanitize=thread and again under
     -fsanitize=address. Every packet is given back exactly once, in its stream's order, never after its stream's
     release and never from the mixer's thread; no voice ever holds more than its 64 packets; the mixer neither
     allocates nor frees; the mixer stops taking three times until the ring is full (nothing is lost); whenever
     the ring is empty the two sides agree; DirectSoundDoWork runs now and then on another thread while the
     game's waits for it; the game closes its sound while the mixer runs, and nothing is left allocated.
+Every case runs whatever the ones before it found, and ends in a line that starts PASS or FAIL; a case's own
+faults are lines that start FAULT, above its FAIL.
 
 Not covered: SDL's own audio thread and its callback's sizes (audio_callback), the clock thread of a machine
 with no device, a change of device; the 32-bit ARM guest's memory order (a PC keeps the order of stores, so a
@@ -90,6 +93,12 @@ NEGATIVE_CONTROLS = {
     "buffer-does-not-play": (
         "\t\tif (change->flags & BUFFER_CHANGE_PLAY)\n\t\t\tbuffer->playing = buffer->frames != 0;\n", ""),
 }
+
+# a fault that only a mixer which stopped taking shows, so the replay cannot: the mixer's voices in the order it
+# heard of them (each new one first), not the order the game made them, which is the lock's
+ORDER_CONTROL = (
+    "for (link = &streams; *link && (*link)->made > stream->made; link = &(*link)->next)",
+    "for (link = &streams; 0; link = &(*link)->next)")
 
 # what the backend takes from the platform's and the SDK's headers (platform.h)
 PLATFORM_H = r'''
@@ -1285,68 +1294,105 @@ streams, each with the packets the game counts and the parameters it set, its bu
 left them, and its listener and settings the game's */
 static void test_compare_sides(void)
 {
-	struct queued_stream *queued;
-	struct queued_buffer *queued_buffer;
-	struct sdl_stream *voice;
-	struct sdl_buffer *buffer;
+	struct queued_stream *queued, *counted;
+	struct queued_buffer *queued_buffer, *counted_buffer;
+	struct sdl_stream *voice, *sought;
+	struct sdl_buffer *buffer, *sought_buffer;
 	struct voice_parameters probe;
-	BOOL matched = TRUE;
+	unsigned long place = 0, of_game, of_mixer;
+	BOOL matched = TRUE, found;
 
 	pthread_mutex_lock(&mixer_lock);
 	voice = streams;
-	for (queued = queued_streams; queued && matched; queued = queued->next)
+	for (queued = queued_streams; queued && matched; queued = queued->next, place++)
 	{
 		if (queued->add_pending || queued->remove_pending || queued->flush_pending || queued->unsent ||
 			queued->completes_pending || queued->wanted_changed)
 		{
-			test_fail("a stream has something for the mixer still, with nothing held back");
+			test_fail("the game's stream %lu has something for the mixer still, with nothing held back (to be "
+				"added %d, removed %d, flushed %d, %lu packets unsent, %lu completed, parameters %d)", place,
+				(int)queued->add_pending, (int)queued->remove_pending, (int)queued->flush_pending, queued->unsent,
+				queued->completes_pending, (int)queued->wanted_changed);
 			matched = FALSE;
 		}
 		else if (voice != &queued->voice)
 		{
-			test_fail("the mixer's voices are not the game's streams");
+			/* (which it is: the same voices in another order, or other voices) */
+			of_game = of_mixer = 0;
+			found = FALSE;
+			for (counted = queued_streams; counted; counted = counted->next)
+				of_game++;
+			for (sought = streams; sought; sought = sought->next)
+			{
+				of_mixer++;
+				if (sought == &queued->voice)
+					found = TRUE;
+			}
+			test_fail("the mixer's voices are not the game's streams: the game has %lu and the mixer %lu, and the "
+				"game's stream %lu (newest first) %s", of_game, of_mixer, place,
+				found ? "is at another place in the mixer's list: the order differs" : "is not in the mixer's list");
 			matched = FALSE;
 		}
 		else
 		{
 			if (voice->packet_count != queued->packet_count)
 			{
-				test_fail("a voice holds %lu packets and the game counts %lu", voice->packet_count,
-					queued->packet_count);
+				test_fail("the voice of the game's stream %lu holds %lu packets and the game counts %lu", place,
+					voice->packet_count, queued->packet_count);
 			}
 			memset(&probe, 0, sizeof(probe));
 			VOICE_PARAMETERS_COPY(&probe, voice);
 			if (memcmp(&probe, &queued->wanted, sizeof(probe)))
-				test_fail("a voice's parameters are not the ones the game set");
+				test_fail("the parameters of the voice of the game's stream %lu are not the ones the game set", place);
 			voice = voice->next;
 		}
 	}
 	if (matched && voice)
-		test_fail("the mixer has a voice the game has no stream for");
+		test_fail("the mixer has a voice more than the game's %lu streams", place);
 	matched = TRUE;
+	place = 0;
 	buffer = buffers;
-	for (queued_buffer = queued_buffers; queued_buffer && matched; queued_buffer = queued_buffer->next)
+	for (queued_buffer = queued_buffers; queued_buffer && matched; queued_buffer = queued_buffer->next, place++)
 	{
 		if (queued_buffer->add_pending || queued_buffer->remove_pending || queued_buffer->wanted.flags)
 		{
-			test_fail("a buffer has something for the mixer still, with nothing held back");
+			test_fail("the game's buffer %lu has something for the mixer still, with nothing held back (to be "
+				"added %d, removed %d, changes %lu)", place, (int)queued_buffer->add_pending,
+				(int)queued_buffer->remove_pending, queued_buffer->wanted.flags);
 			matched = FALSE;
 		}
 		else if (buffer != &queued_buffer->voice)
 		{
-			test_fail("the mixer's buffers are not the game's");
+			of_game = of_mixer = 0;
+			found = FALSE;
+			for (counted_buffer = queued_buffers; counted_buffer; counted_buffer = counted_buffer->next)
+				of_game++;
+			for (sought_buffer = buffers; sought_buffer; sought_buffer = sought_buffer->next)
+			{
+				of_mixer++;
+				if (sought_buffer == &queued_buffer->voice)
+					found = TRUE;
+			}
+			test_fail("the mixer's buffers are not the game's: the game has %lu and the mixer %lu, and the game's "
+				"buffer %lu (newest first) %s", of_game, of_mixer, place,
+				found ? "is at another place in the mixer's list: the order differs" : "is not in the mixer's list");
 			matched = FALSE;
 		}
 		else
 		{
 			if (buffer->frames != queued_buffer->frames || buffer->loop_start != queued_buffer->loop_start ||
 				buffer->loop_end != queued_buffer->loop_end || buffer->looping != queued_buffer->looping)
-				test_fail("a buffer is not as the game's calls left it");
+			{
+				test_fail("the game's buffer %lu is not as its calls left it: %lu frames, a loop from %lu to %lu, "
+					"looping %d with the mixer; %lu, %lu to %lu, %d with the game", place, buffer->frames,
+					buffer->loop_start, buffer->loop_end, (int)buffer->looping, queued_buffer->frames,
+					queued_buffer->loop_start, queued_buffer->loop_end, (int)queued_buffer->looping);
+			}
 			buffer = buffer->next;
 		}
 	}
 	if (matched && buffer)
-		test_fail("the mixer has a buffer the game has not");
+		test_fail("the mixer has a buffer more than the game's %lu", place);
 	if (memcmp(&listener, &mixer_wanted.listener, sizeof(listener)))
 		test_fail("the mixer's listener is not the game's");
 	if (environment_serial != mixer_wanted.environment_serial)
@@ -1706,7 +1752,7 @@ static void *test_holder_thread(void *parameter)
 /* (a call that waits for the lock never returns: the alarm ends the test) */
 static void test_alarm(int number)
 {
-	static const char text[] = "FAIL: a call of the game's waited for the mixer's lock\n";
+	static const char text[] = "a call of the game's waited for the mixer's lock until the alarm\n";
 
 	(void)number;
 	if (write(1, text, sizeof(text) - 1) < 0)
@@ -1846,6 +1892,22 @@ def summary(printed):
     return printed.splitlines()[-1] if printed else "no output"
 
 
+def explained(status, sanitizer=None):
+    """What a case's exit status says of how it ended (the harness's main and test_alarm)."""
+    if status is None:
+        return "it did not end in time"
+    if status < 0:
+        return "signal %d ended it" % -status
+    if status == 1 and sanitizer == "address":
+        return "exit status 1: AddressSanitizer's report above, or a call waited for the mixer's lock until the alarm"
+    return {
+        0: "exit status 0: no fault",
+        1: "exit status 1: a call waited for the mixer's lock until the alarm ended the case",
+        2: "exit status 2: the case could not start",
+        3: "exit status 3: the faults above, each on a line that starts FAULT",
+    }.get(status, "exit status %d, none of the harness's own: a sanitizer's report or a crash, above" % status)
+
+
 def replayed(executable, work, mode, channels, seed, frames):
     """The script replayed under the lock or through the queue: exit status, output, samples, what happened."""
     pcm, log = work / (mode + ".pcm"), work / (mode + ".log")
@@ -1888,6 +1950,8 @@ def run(cc):
     backend = backend_source()
     if "static void mixer_queue_take(void)" not in backend or 'config_boolean("debug.mixer_lock")' not in backend:
         raise LookupError("the backend no longer has a queue that debug.mixer_lock turns off")
+    # (every case runs, whatever the ones before it found: one run says all that is wrong)
+    failed = 0
     with tempfile.TemporaryDirectory(prefix="halo-audio-queue-") as directory:
         work = Path(directory)
         for name, text in HEADERS.items():
@@ -1903,15 +1967,17 @@ def run(cc):
             if lock[0] != 0 or queue[0] != 0 or difference:
                 print(lock[1])
                 print(queue[1])
-                print("FAIL: the calls through the queue are not the calls under the lock (%s; exit status %s under "
-                      "the lock, %s through the queue; %s)" % (
-                          channels, lock[0], queue[0], difference or "the same bytes"))
-                return 1
-            if not lock[2] or lock[2].count(0) == len(lock[2]):
+                print("FAIL: the calls through the queue are not the calls under the lock (%s; under the lock, %s; "
+                      "through the queue, %s; %s)" % (
+                          channels, explained(lock[0]), explained(queue[0]), difference or "the same bytes"))
+                failed += 1
+            elif not lock[2] or lock[2].count(0) == len(lock[2]):
                 print("FAIL: the replay made no sound (%s): nothing was compared" % channels)
-                return 1
-            print("PASS: the same calls through the queue and under the lock, %s: the same %d bytes of samples and "
-                  "%d lines of what happened (%s)" % (channels, len(lock[2]), len(lock[3].splitlines()), queue[4]))
+                failed += 1
+            else:
+                print("PASS: the same calls through the queue and under the lock, %s: the same %d bytes of samples "
+                      "and %d lines of what happened (%s)" % (
+                          channels, len(lock[2]), len(lock[3].splitlines()), queue[4]))
 
         # the queue with a fault must be told from the lock
         for name, (before, after) in NEGATIVE_CONTROLS.items():
@@ -1922,50 +1988,74 @@ def run(cc):
             if lock[0] != 0 or not difference:
                 print(lock[1])
                 print(queue[1])
-                print("FAIL: the queue with a fault (%s) was not told from the lock (exit status %s under the lock, "
-                      "%s through the queue): the test cannot see it" % (name, lock[0], queue[0]))
-                return 1
-            print("PASS: negative control %s: seen (%s)" % (name, difference))
+                print("FAIL: the queue with a fault (%s) was not told from the lock (under the lock, %s; through the "
+                      "queue, %s): the test cannot see it" % (name, explained(lock[0]), explained(queue[0])))
+                failed += 1
+            else:
+                print("PASS: negative control %s: seen (%s)" % (name, difference))
 
         # no call waits
         status, printed, logged = ran([str(plain), "held", "queue", str(HELD_CALLS), str(HELD_BOUND), "120"])
         if status != 0:
             print(printed)
             print(logged)
-            print("FAIL: with the mixer's lock held the game's calls did not all return in time, or something was "
-                  "lost (exit status %s)" % status)
-            return 1
-        print("PASS: no call waits: %s" % summary(printed))
+            print("FAIL: the game's calls with the mixer's lock held and no mixer running, then with the mixer "
+                  "running again: %s" % explained(status))
+            failed += 1
+        else:
+            print("PASS: no call waits: %s" % summary(printed))
         status, printed, logged = ran([str(plain), "held", "lock", str(HELD_CALLS), str(HELD_BOUND), "3"])
         if status != 1 or "waited for the mixer's lock" not in printed:
             print(printed)
             print(logged)
-            print("FAIL: the same calls under debug.mixer_lock were not seen to wait for the lock (exit status %s): "
-                  "the test cannot see a call that waits" % status)
-            return 1
-        print("PASS: negative control calls-under-the-lock: seen (%s)" % summary(printed))
+            print("FAIL: the same calls under debug.mixer_lock were not seen to wait for the lock (%s): the test "
+                  "cannot see a call that waits" % explained(status))
+            failed += 1
+        else:
+            print("PASS: negative control calls-under-the-lock: seen (%s)" % summary(printed))
+        control = built(cc, work, "control", mutated(backend, *ORDER_CONTROL), ["-O2"])
+        status, printed, logged = ran([str(control), "held", "queue", str(HELD_CALLS), str(HELD_BOUND), "120"])
+        seen = [line for line in printed.splitlines() if "the order differs" in line]
+        if status != 3 or not seen:
+            print(printed)
+            print(logged)
+            print("FAIL: the mixer's voices in the order it heard of them were not told from the game's streams "
+                  "(%s): the test cannot see their order" % explained(status))
+            failed += 1
+        else:
+            print("PASS: negative control voices-in-the-order-heard: seen (%s)" % seen[0])
 
         # two threads
         for sanitizer, frames in (("thread", 600), ("address", 1200)):
-            checked = built(cc, work, sanitizer, backend,
-                            ["-O1", "-g", "-fno-omit-frame-pointer", "-fsanitize=" + sanitizer])
+            try:
+                checked = built(cc, work, sanitizer, backend,
+                                ["-O1", "-g", "-fno-omit-frame-pointer", "-fsanitize=" + sanitizer])
+            except RuntimeError as error:
+                print("FAIL: two threads under -fsanitize=%s: %s" % (sanitizer, error))
+                failed += 1
+                continue
             cases = [["stress", "3", str(frames)]]
             if sanitizer == "address":
-                cases.append(["held", "queue", str(HELD_CALLS), str(4 * HELD_BOUND), "300"])
+                cases.append(["held", "queue", str(HELD_CALLS), str(4 * HELD_BOUND), "120"])
             for case in cases:
-                status, printed, logged = ran([str(checked), *case])
+                status, printed, logged = ran([str(checked), *case], timeout=300)
+                named = "two threads" if case[0] == "stress" else "no call waits"
                 if status != 0:
                     print(printed)
                     print(logged)
-                    print("FAIL: %s under -fsanitize=%s (exit status %s)" % (case[0], sanitizer, status))
-                    return 1
-                print("PASS: %s under -fsanitize=%s: %s" % (
-                    "two threads" if case[0] == "stress" else "no call waits", sanitizer, summary(printed)))
-    return 0
+                    print("FAIL: %s under -fsanitize=%s: %s" % (named, sanitizer, explained(status, sanitizer)))
+                    failed += 1
+                else:
+                    print("PASS: %s under -fsanitize=%s: %s" % (named, sanitizer, summary(printed)))
+    if failed:
+        print("FAIL: %d of the cases above" % failed)
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--cc", default="clang")
     arguments = parser.parse_args()
+    # (each case's line as it ends, also to a pipe: a run cut short shows how far it came)
+    sys.stdout.reconfigure(line_buffering=True)
     sys.exit(run(arguments.cc))
