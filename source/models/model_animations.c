@@ -1412,16 +1412,22 @@ void overlay_animation_apply_continuous(
 				}
 				else
 				{
-					real_point3d const *this_translation;
-					real_point3d const *next_translation;
+					/* port: copies of the two points. The animation's data
+					is at any address, and points_interpolate reads its
+					points as reals, which a 32-bit ARM processor traps on
+					at an address that is not a multiple of four (here the
+					copies are made of loads it does anywhere:
+					tools/android_build.py, GUEST_ARM_UNALIGNED_DATA_FILES) */
+					real_point3d this_translation;
+					real_point3d next_translation;
 
-					this_translation = (real_point3d const *)data;
+					this_translation = *(real_point3d const *)data;
 					data += sizeof(real_point3d);
-					next_translation = (real_point3d const *)next_data;
+					next_translation = *(real_point3d const *)next_data;
 					next_data += sizeof(real_point3d);
 					points_interpolate(
-						this_translation,
-						next_translation,
+						&this_translation,
+						&next_translation,
 						fraction,
 						&translation);
 				}
@@ -1686,16 +1692,22 @@ void overlay_animation_apply_continuous_scaled(
 				}
 				else
 				{
-					real_point3d const *this_translation;
-					real_point3d const *next_translation;
+					/* port: copies of the two points. The animation's data
+					is at any address, and points_interpolate reads its
+					points as reals, which a 32-bit ARM processor traps on
+					at an address that is not a multiple of four (here the
+					copies are made of loads it does anywhere:
+					tools/android_build.py, GUEST_ARM_UNALIGNED_DATA_FILES) */
+					real_point3d this_translation;
+					real_point3d next_translation;
 
-					this_translation = (real_point3d const *)data;
+					this_translation = *(real_point3d const *)data;
 					data += sizeof(real_point3d);
-					next_translation = (real_point3d const *)next_data;
+					next_translation = *(real_point3d const *)next_data;
 					next_data += sizeof(real_point3d);
 					points_interpolate(
-						this_translation,
-						next_translation,
+						&this_translation,
+						&next_translation,
 						fraction,
 						&translation);
 				}
@@ -2414,7 +2426,14 @@ static void animation_get_keyframe_translation(
 				1584,
 				real_frame_index< (real)next_keyframe_frame_index);
 
-			points_interpolate(this_keyframe, next_keyframe, fraction, translation);
+			{
+				/* port: copies of the two points, as where the frames' own points are
+				interpolated above: the keyframes are at any address */
+				real_point3d this_point = *this_keyframe;
+				real_point3d next_point = *next_keyframe;
+
+				points_interpolate(&this_point, &next_point, fraction, translation);
+			}
 		}
 	}
 

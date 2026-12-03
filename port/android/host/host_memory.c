@@ -32,6 +32,7 @@ refuses and the game, written for x86, may make.
 */
 
 #include "host.h"
+#include "host_perf.h"
 #include "host_watch_hash.h"
 
 #include <errno.h>
@@ -1417,6 +1418,10 @@ static int emulate_unaligned(siginfo_t *information, ucontext_t *ucontext)
 	const char *kind = "?";
 	int probe = in_unaligned_probe(pc);
 	uint32_t at;
+	/* (for the log's account of what holds the game's thread up: the time
+	here, to which the kernel's delivery of the signal and return from it
+	add about as much again) */
+	uint64_t since = host_perf_stats() ? host_perf_now() : 0;
 
 	if (information->si_code != BUS_ADRALN || (registers->arm_cpsr & 0x20) || (pc & 3) || !(address & 3))
 		return 0;
@@ -1445,6 +1450,7 @@ static int emulate_unaligned(siginfo_t *information, ucontext_t *ucontext)
 		if (count <= 32 || (count & (count - 1)) == 0)
 			host_logf(HOST_LOG_WARN, "misaligned %s at %08x of address %08x done by the host (%lu so far)",
 				kind, at, address, count);
+		host_perf_waited(HOST_PERF_WAIT_TRAP, since ? host_perf_now() - since : 0);
 	}
 	return 1;
 }

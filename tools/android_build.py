@@ -147,8 +147,34 @@ GUEST_ARM_ABI_FLAGS = [
     # (port/android/host/host_memory.c)
     "-fmax-type-align=4",
     "-fdata-sections",
+    # and no two loads or stores of a word are made into one of several
+    # (LDRD, LDM, STRD, STM) where the compiler cannot see the address is a
+    # multiple of four: each of those the host would have to do, at the
+    # cost of a trap
+    "-mllvm", "-arm-assume-misaligned-load-store",
     "-O2",
 ]
+# Game units that read reals and structures out of data that is at any
+# address (an animation's frames in a map, the scripts' stack): in the 32-bit
+# guest every pointer of theirs is taken to be to any address, so that such
+# a read is made of byte and word loads, which the processor does anywhere,
+# and not of a floating-point or NEON load, which traps on an address that
+# is not a multiple of four (the host then does it, port/android/host/
+# host_memory.c: about 110 to 900 traps a second in a mission on a Fire TV,
+# each a round trip through the kernel on the game's thread). The cost is a
+# move between registers on those units' reads of reals through pointers,
+# which is why it is these units and not every one.
+GUEST_ARM_UNALIGNED_DATA_FILES = {
+    "source/models/model_animations.c",
+    "source/hs/hs.c",
+    "source/hs/hs_compile.c",
+    "source/hs/hs_globals_external.c",
+    "source/hs/hs_library_external.c",
+    "source/hs/hs_runtime.c",
+    "source/hs/hs_scenario_definitions.c",
+    "source/hs/object_lists.c",
+}
+
 # the instruction set without configure.py --android-guest-cpu: what every
 # armeabi-v7a device with NEON has
 GUEST_ARM_DEFAULT_CPU_FLAGS = ["-march=armv7-a", "-mfpu=neon"]
@@ -575,6 +601,8 @@ def generate_android_build(n: Writer, sln: Any) -> None:
             cflags += " " + updater_defines(getattr(sln, "port_release", False))
         if source.as_posix() in VARIADIC_PROTOTYPE_FILES:
             cflags += f" -include {PORT_DIR}/include/halo_android_variadic_prototypes.h"
+        if arm32 and source.as_posix() in GUEST_ARM_UNALIGNED_DATA_FILES:
+            cflags += " -fmax-type-align=1"
         objects.append(guest_object(source, cflags))
     for source in sorted(Path(config["game_sources"]).glob("*.c")):
         objects.append(guest_object(source, game_cflags))
