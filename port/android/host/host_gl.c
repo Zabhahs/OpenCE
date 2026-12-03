@@ -103,6 +103,121 @@ static void run_read_buffer_later(const union host_gl_slot *a)
 	read_buffer_later_now((uint32_t)a[0].i, (uint32_t)a[1].i, (uint32_t)a[2].i, (uint32_t)a[3].i);
 }
 
+/* ---------- shaders and programs, each made in one call
+
+(guest_host.h: with the GL thread the renderer's own calls for one program
+were more than two hundred waits of the game's thread) */
+
+struct shader_call
+{
+	uint32_t type;
+	const char *source;
+	char *log;
+	uint32_t log_size;
+	uint32_t shader;
+};
+
+static void compile_shader_now(void *context)
+{
+	struct shader_call *call = context;
+	GLuint shader = glCreateShader(call->type);
+	GLint status = 0;
+
+	call->shader = 0;
+	if (call->log_size)
+		call->log[0] = 0;
+	glShaderSource(shader, 1, &call->source, NULL);
+	glCompileShader(shader);
+	glGetShaderiv(shader, GL_COMPILE_STATUS, &status);
+	if (!status)
+	{
+		if (call->log_size)
+			glGetShaderInfoLog(shader, (GLsizei)call->log_size, NULL, call->log);
+		glDeleteShader(shader);
+		return;
+	}
+	call->shader = shader;
+}
+
+uint32_t host_gl_compile_shader(uint32_t type, const char *source, char *log, uint32_t log_size)
+{
+	struct shader_call call = { type, source, log, log_size, 0 };
+
+	if (host_gl_threaded())
+		host_gl_thread_call(compile_shader_now, &call);
+	else
+		compile_shader_now(&call);
+	return call.shader;
+}
+
+struct program_call
+{
+	uint32_t vertex_shader, fragment_shader;
+	const char *names;
+	uint32_t count;
+	int *locations;
+	char *log;
+	uint32_t log_size;
+	uint32_t program;
+};
+
+static void link_program_now(void *context)
+{
+	struct program_call *call = context;
+	GLuint program = glCreateProgram();
+	GLint status = 0;
+	const char *name = call->names;
+	uint32_t index;
+	int elements_end = 0;
+
+	call->program = 0;
+	if (call->log_size)
+		call->log[0] = 0;
+	glAttachShader(program, call->vertex_shader);
+	glAttachShader(program, call->fragment_shader);
+	glLinkProgram(program);
+	glGetProgramiv(program, GL_LINK_STATUS, &status);
+	if (!status)
+	{
+		if (call->log_size)
+			glGetProgramInfoLog(program, (GLsizei)call->log_size, NULL, call->log);
+		glDeleteProgram(program);
+		return;
+	}
+	for (index = 0; index < call->count; index++)
+	{
+		/* (an array's elements, "c[1]" and on: the renderer stops at the
+		first one the program does not have, so the driver is not asked for
+		the ones after it) */
+		int element = strchr(name, '[') != NULL;
+
+		if (element && elements_end)
+		{
+			call->locations[index] = -1;
+		}
+		else
+		{
+			call->locations[index] = glGetUniformLocation(program, name);
+			if (element && call->locations[index] < 0)
+				elements_end = 1;
+		}
+		name += strlen(name) + 1;
+	}
+	call->program = program;
+}
+
+uint32_t host_gl_link_program(uint32_t vertex_shader, uint32_t fragment_shader, const char *names, uint32_t count,
+	int *locations, char *log, uint32_t log_size)
+{
+	struct program_call call = { vertex_shader, fragment_shader, names, count, locations, log, log_size, 0 };
+
+	if (host_gl_threaded())
+		host_gl_thread_call(link_program_now, &call);
+	else
+		link_program_now(&call);
+	return call.program;
+}
+
 /* (host_gl_thread.c's start) */
 void host_gl_helpers_register(void)
 {

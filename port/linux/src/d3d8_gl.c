@@ -1804,6 +1804,17 @@ void WINAPI D3DDevice_BlockUntilVerticalBlank(void)
 
 GLuint xgpu_compile_shader(GLenum type, const char *source, const char *what)
 {
+#ifdef HALO_ANDROID
+	/* one call of the host's: with the GL thread each call below that
+	returns something, or passes the source, is waited for
+	(port/android/host/host_gl.c) */
+	char log[4096];
+	GLuint shader = host_gl_compile_shader(type, source, log, sizeof(log));
+
+	if (!shader)
+		platform_log("cannot compile the %s shader:\n%s\n%s", what, log, source);
+	return shader;
+#else
 	GLuint shader = glCreateShader(type);
 	GLint status = 0;
 
@@ -1820,10 +1831,20 @@ GLuint xgpu_compile_shader(GLenum type, const char *source, const char *what)
 		return 0;
 	}
 	return shader;
+#endif
 }
 
 GLuint xgpu_link_program(GLuint vertex_shader, GLuint fragment_shader, const char *what)
 {
+#ifdef HALO_ANDROID
+	/* (one call of the host's, as xgpu_compile_shader) */
+	char log[4096];
+	GLuint program = host_gl_link_program(vertex_shader, fragment_shader, "", 0, NULL, log, sizeof(log));
+
+	if (!program)
+		platform_log("cannot link the %s program: %s", what, log);
+	return program;
+#else
 	GLuint program = glCreateProgram();
 	GLint status = 0;
 
@@ -1840,6 +1861,7 @@ GLuint xgpu_link_program(GLuint vertex_shader, GLuint fragment_shader, const cha
 		return 0;
 	}
 	return program;
+#endif
 }
 
 #ifndef HALO_GLES
@@ -3949,6 +3971,78 @@ static GLuint fragment_shader_get(const struct nv2a_pixel_shader_key *key)
 	return entry->shader;
 }
 
+#ifdef HALO_ANDROID
+/* A new program's uniforms on Android: the host links the program and looks
+up every name program_get asks for in one call (host_gl_link_program), which
+with the GL thread is one wait of the game's thread where there were more
+than two hundred, in the frame that first draws with the program. The names
+in the order of their locations in program_locations: c, c[1] to the last
+register, then these. */
+static const char *const program_uniform_names[] =
+{
+	"viewport_scale", "viewport_offset", "point_size", "ps_c0", "ps_c1", "ps_final_c0", "ps_final_c1", "fog_color",
+	"fog_parameters", "alpha_reference", "bump_matrix", "bump_luminance", "texture_scale", "texture_lod_bias",
+	"screen_offset", "height_fade", "depth_bias", "blend_constant", "model_lights", "tex0", "tex1", "tex2", "tex3"
+};
+#define PROGRAM_UNIFORM_NAMES (sizeof(program_uniform_names) / sizeof(program_uniform_names[0]))
+#define PROGRAM_LOCATIONS (XGPU_VERTEX_CONSTANT_COUNT + PROGRAM_UNIFORM_NAMES)
+
+static GLint program_locations[PROGRAM_LOCATIONS];
+
+static GLuint program_link_with_locations(GLuint vertex_shader, GLuint fragment_shader)
+{
+	static char *names;
+	char log[4096];
+	GLuint program;
+
+	if (!names)
+	{
+		unsigned long index;
+		char *end;
+
+		/* (a register's name is 7 characters at most with its end, and the
+		others' 17) */
+		names = malloc(XGPU_VERTEX_CONSTANT_COUNT * 8 + PROGRAM_UNIFORM_NAMES * 20);
+		if (!names)
+			return 0;
+		end = names;
+		end += sprintf(end, "c") + 1;
+		for (index = 1; index < XGPU_VERTEX_CONSTANT_COUNT; index++)
+			end += sprintf(end, "c[%lu]", index) + 1;
+		for (index = 0; index < PROGRAM_UNIFORM_NAMES; index++)
+			end += sprintf(end, "%s", program_uniform_names[index]) + 1;
+	}
+	program = host_gl_link_program(vertex_shader, fragment_shader, names, (unsigned int)PROGRAM_LOCATIONS,
+		program_locations, log, sizeof(log));
+	if (!program)
+		platform_log("cannot link the shader program: %s", log);
+	return program;
+}
+
+/* (of the program program_link_with_locations linked last) */
+static GLint program_location(GLuint program, const char *name)
+{
+	unsigned long index;
+
+	if (name[0] == 'c' && !name[1])
+		return program_locations[0];
+	if (name[0] == 'c' && name[1] == '[')
+	{
+		index = strtoul(name + 2, NULL, 10);
+		if (index < XGPU_VERTEX_CONSTANT_COUNT)
+			return program_locations[index];
+	}
+	for (index = 0; index < PROGRAM_UNIFORM_NAMES; index++)
+	{
+		if (!strcmp(name, program_uniform_names[index]))
+			return program_locations[XGPU_VERTEX_CONSTANT_COUNT + index];
+	}
+	return glGetUniformLocation(program, name);
+}
+#else
+#define program_location(program, name) glGetUniformLocation(program, name)
+#endif
+
 static struct program_entry *program_get(GLuint vertex_shader, GLuint fragment_shader)
 {
 	static struct program_entry *last;
@@ -4006,12 +4100,16 @@ static struct program_entry *program_get(GLuint vertex_shader, GLuint fragment_s
 		program_cache_store(entry->program, shader_hash(vertex_shader), shader_hash(fragment_shader));
 	}
 #else
+#ifdef HALO_ANDROID
+	entry->program = program_link_with_locations(vertex_shader, fragment_shader);
+#else
 	entry->program = xgpu_link_program(vertex_shader, fragment_shader, "shader");
+#endif
 	if (!entry->program)
 		return NULL;
 #endif
 	state_program(entry->program);
-	entry->constants = glGetUniformLocation(entry->program, "c");
+	entry->constants = program_location(entry->program, "c");
 	entry->constant_count = XGPU_VERTEX_CONSTANT_COUNT;
 	if (entry->constants >= 0)
 	{
@@ -4026,7 +4124,7 @@ static struct program_entry *program_get(GLuint vertex_shader, GLuint fragment_s
 			GLint location;
 
 			snprintf(name, sizeof(name), "c[%lu]", index);
-			location = glGetUniformLocation(entry->program, name);
+			location = program_location(entry->program, name);
 			if (location < 0)
 			{
 				entry->constant_count = index;
@@ -4040,31 +4138,31 @@ static struct program_entry *program_get(GLuint vertex_shader, GLuint fragment_s
 			}
 		}
 	}
-	entry->viewport_scale = glGetUniformLocation(entry->program, "viewport_scale");
-	entry->viewport_offset = glGetUniformLocation(entry->program, "viewport_offset");
-	entry->point_size = glGetUniformLocation(entry->program, "point_size");
-	entry->ps_c0 = glGetUniformLocation(entry->program, "ps_c0");
-	entry->ps_c1 = glGetUniformLocation(entry->program, "ps_c1");
-	entry->ps_final_c0 = glGetUniformLocation(entry->program, "ps_final_c0");
-	entry->ps_final_c1 = glGetUniformLocation(entry->program, "ps_final_c1");
-	entry->fog_color = glGetUniformLocation(entry->program, "fog_color");
-	entry->fog_parameters = glGetUniformLocation(entry->program, "fog_parameters");
-	entry->alpha_reference = glGetUniformLocation(entry->program, "alpha_reference");
-	entry->bump_matrix = glGetUniformLocation(entry->program, "bump_matrix");
-	entry->bump_luminance = glGetUniformLocation(entry->program, "bump_luminance");
-	entry->texture_scale = glGetUniformLocation(entry->program, "texture_scale");
-	entry->texture_lod_bias = glGetUniformLocation(entry->program, "texture_lod_bias");
-	entry->screen_offset = glGetUniformLocation(entry->program, "screen_offset");
-	entry->height_fade = glGetUniformLocation(entry->program, "height_fade");
-	entry->depth_bias = glGetUniformLocation(entry->program, "depth_bias");
-	entry->blend_constant = glGetUniformLocation(entry->program, "blend_constant");
-	entry->model_lights = glGetUniformLocation(entry->program, "model_lights");
+	entry->viewport_scale = program_location(entry->program, "viewport_scale");
+	entry->viewport_offset = program_location(entry->program, "viewport_offset");
+	entry->point_size = program_location(entry->program, "point_size");
+	entry->ps_c0 = program_location(entry->program, "ps_c0");
+	entry->ps_c1 = program_location(entry->program, "ps_c1");
+	entry->ps_final_c0 = program_location(entry->program, "ps_final_c0");
+	entry->ps_final_c1 = program_location(entry->program, "ps_final_c1");
+	entry->fog_color = program_location(entry->program, "fog_color");
+	entry->fog_parameters = program_location(entry->program, "fog_parameters");
+	entry->alpha_reference = program_location(entry->program, "alpha_reference");
+	entry->bump_matrix = program_location(entry->program, "bump_matrix");
+	entry->bump_luminance = program_location(entry->program, "bump_luminance");
+	entry->texture_scale = program_location(entry->program, "texture_scale");
+	entry->texture_lod_bias = program_location(entry->program, "texture_lod_bias");
+	entry->screen_offset = program_location(entry->program, "screen_offset");
+	entry->height_fade = program_location(entry->program, "height_fade");
+	entry->depth_bias = program_location(entry->program, "depth_bias");
+	entry->blend_constant = program_location(entry->program, "blend_constant");
+	entry->model_lights = program_location(entry->program, "model_lights");
 	for (stage = 0; stage < D3DTSS_MAXSTAGES; stage++)
 	{
 		char name[8];
 
 		snprintf(name, sizeof(name), "tex%d", stage);
-		glUniform1i(glGetUniformLocation(entry->program, name), stage);
+		glUniform1i(program_location(entry->program, name), stage);
 	}
 	last = entry;
 	return entry;

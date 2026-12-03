@@ -55,6 +55,8 @@ host_sdl_get_audio_stream_available
 host_sdl_destroy_audio_stream
 host_gl_get_string
 host_gl_has_extension
+host_gl_compile_shader
+host_gl_link_program
 host_gl_read_buffer
 host_gl_read_buffer_later
 host_perf_guest_waited

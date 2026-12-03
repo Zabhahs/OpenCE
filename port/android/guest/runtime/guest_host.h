@@ -113,6 +113,16 @@ void host_sdl_destroy_audio_stream(unsigned int stream);
 void host_gl_get_string(unsigned int name, int index, char *buffer, unsigned int size);
 /* nonzero if the context supports the named extension */
 int host_gl_has_extension(const char *name);
+/* A shader compiled, and a program linked from two of them with its
+uniforms' locations (count names one after another in names, each ended by
+a 0; a location is -1 for a name the program does not have), each in one
+call: with the GL thread a call that returns something is waited for, and
+the renderer's own way was one for the name of the object, one for whether
+it compiled or linked, and one for every uniform's name, some two hundred a
+program. 0 with the driver's log in log if it does not compile or link. */
+unsigned int host_gl_compile_shader(unsigned int type, const char *source, char *log, unsigned int log_size);
+unsigned int host_gl_link_program(unsigned int vertex_shader, unsigned int fragment_shader, const char *names,
+	unsigned int count, int *locations, char *log, unsigned int log_size);
 /* copies size bytes at offset of a GL buffer object into data, waiting for
 the GPU's writes to it */
 void host_gl_read_buffer(unsigned int buffer, unsigned int offset, unsigned int size, void *data);

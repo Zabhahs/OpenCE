@@ -49,6 +49,9 @@ extern struct xgpu_capabilities xgpu_capabilities;
 
 /* port/android/guest/runtime/guest_host.h */
 int host_gl_has_extension(const char *name);
+unsigned int host_gl_compile_shader(unsigned int type, const char *source, char *log, unsigned int log_size);
+unsigned int host_gl_link_program(unsigned int vertex_shader, unsigned int fragment_shader, const char *names,
+	unsigned int count, int *locations, char *log, unsigned int log_size);
 void host_gl_read_buffer(unsigned int buffer, unsigned int offset, unsigned int size, void *data);
 void host_gl_read_buffer_later(unsigned int buffer, unsigned int offset, unsigned int size, unsigned int serial);
 int host_gl_read_buffer_result(void *data, unsigned int size, unsigned int *serial);
