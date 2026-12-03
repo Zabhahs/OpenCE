@@ -32,6 +32,15 @@ typedef int chant_mutex_t;
 #define PTHREAD_MUTEX_INITIALIZER 0
 static void pthread_mutex_lock(pthread_mutex_t *lock) {assert(!*lock); *lock = 1;}
 static void pthread_mutex_unlock(pthread_mutex_t *lock) {assert(*lock); *lock = 0;}
+/* One thread: the lock is free whenever it is taken against the mixer
+(mixer_lock_take), so nothing waits, is timed or yields. */
+static int pthread_mutex_trylock(pthread_mutex_t *lock) {assert(!*lock); *lock = 1; return 0;}
+struct chant_timespec {long tv_sec, tv_nsec;};
+#define timespec chant_timespec
+#undef CLOCK_MONOTONIC
+#define CLOCK_MONOTONIC 0
+#define clock_gettime(clock, time) memset((time), 0, sizeof(*(time)))
+#define sched_yield() ((void)0)
 static float effects_volume = 1.0f;
 static double config_real(const char *name) {(void)name; return effects_volume;}
 static void audio_start(void) {}

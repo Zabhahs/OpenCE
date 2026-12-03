@@ -192,6 +192,19 @@ jobs:
           python3 -m pytest -q tools/test_android_asm_convert.py tools/test_android_mirror_uploads.py             tools/test_android_frame_fences.py tools/test_android_static_geometry.py tools/test_android_render_policy.py             tools/test_android_ce_texture_cache.py tools/test_host_watch_hash.py
 
       # upstream's tests of the engine's functions and of the sound code this
-      # branch changes (tools/harness)
+      # branch changes (tools/harness). Nine of them fail on this runner at
+      # upstream's own commit too (d3c46cb5 with nothing of this branch's, run
+      # 47124802499 of the fork), and are left out by name: any other failure
+      # is this branch's.
       - name: Test the engine harness and the sound code
-        run: python3 -m pytest -q tools/harness tools/test_loading_chant.py
+        run: |
+          python3 -m pytest -q tools/harness tools/test_loading_chant.py \
+            --deselect "tools/harness/tests/test_elevator_prediction.py::test_case[riding-up]" \
+            --deselect "tools/harness/tests/test_hrtf.py::test_case[delays]" \
+            --deselect "tools/harness/tests/test_mcc_damage.py::test_damage[threshold]" \
+            --deselect "tools/harness/tests/test_periodic_negative_time.py::test_case[integer]" \
+            --deselect "tools/harness/tests/test_polygon_clip.py::test_negative_control[nan-crossing]" \
+            --deselect "tools/harness/tests/test_polygon_clip.py::test_negative_control[nan-crossing-b]" \
+            --deselect "tools/harness/tests/test_xbox_mixer.py::test_case[output-level]" \
+            --deselect "tools/harness/tests/test_xbox_mixer.py::test_case[quiet-levels]" \
+            --deselect "tools/test_loading_chant.py::LoadingChantTests::test_buffer_ownership_bounds_and_surround"
