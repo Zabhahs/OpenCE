@@ -322,6 +322,8 @@ boolean _rasterizer_environment_shadow_begin(
 		shadow_setup = FALSE;
 		shadow_used = FALSE;
 		shadow_restored = FALSE;
+		/* port: debug.shadow_stats (port/linux/game/shadow_stats.c) */
+		shadow_stats_shadow_begin();
 
 		if (rasterizer_debug_options.statistics_mode ==
 			_rasterizer_statistics_mode_enabled)
@@ -503,6 +505,8 @@ void _rasterizer_environment_shadow_model_draw(
 				0,
 				triangle_buffer->count,
 				vertex_buffer);
+			/* port: debug.shadow_stats */
+			shadow_stats_silhouette_part();
 
 			if (rasterizer_debug_options.statistics_mode ==
 				_rasterizer_statistics_mode_enabled)
@@ -822,6 +826,8 @@ void _rasterizer_environment_shadow_draw(
 			first_triangle_index,
 			triangle_count,
 			vertex_buffer);
+		/* port: debug.shadow_stats */
+		shadow_stats_receivers(triangle_count);
 
 		if (rasterizer_debug_options.statistics_mode ==
 			_rasterizer_statistics_mode_enabled)

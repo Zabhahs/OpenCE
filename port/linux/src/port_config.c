@@ -1328,6 +1328,11 @@ static const struct config_setting config_settings[] =
 		"graphics with Mesa's driver (which can hang without), 0 never." },
 	{ "debug.gpu_stats", _config_boolean, "false", "HALO_GPU_STATS", _environment_set_is_true, _platform_all,
 		"Log the renderer's draw counts once a second." },
+	{ "debug.shadow_stats", _config_boolean, "false", "HALO_SHADOW_STATS", _environment_set_is_true, _platform_all,
+		"Log once a second what the object shadow pass did with each object of\n"
+		"one frame: left out (too small, too lightly shadowed, ...), cast with no\n"
+		"surface to fall on, or drawn; and a line for each character with its\n"
+		"size, darkness and movement (port/linux/game/shadow_stats.c)." },
 	{ "debug.gpu_trace_frame", _config_integer, "-1", "HALO_GPU_TRACE", _environment_value, _platform_all,
 		"Log every draw of this frame; -1 none." },
 	{ "debug.gpu_trace_constants", _config_boolean, "false", "HALO_GPU_TRACE_CONSTANTS", _environment_set_is_true, _platform_all,

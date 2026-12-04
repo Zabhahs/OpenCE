@@ -36,6 +36,13 @@ void render_interpolation_first_person(short local_player_index, long weapon_ind
 	struct real_matrix4x3 *node_matrices, short node_count, struct render_camera const *camera);
 float render_interpolation_game_time_sec(long ticks);
 
+/* debug.shadow_stats: what the object shadow pass did with each object
+(port/linux/game/shadow_stats.c; render_objects.c, rasterizer_xbox_shadows.c) */
+void shadow_stats_shadow_begin(void);
+void shadow_stats_silhouette_part(void);
+void shadow_stats_receivers(long triangle_count);
+void shadow_stats_object(long object_index, int eligible, float level_of_detail_pixels, float shadow_darkness);
+
 /* whether the map being loaded, by the name it was loaded by, is a
 downloaded one, whose scripts may call and set less: one map sharing
 downloaded, or one game.downloaded_maps names (port/linux/game/map_share.c) */
