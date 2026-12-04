@@ -145,6 +145,36 @@ jobs:
           ls -l build/android/halo_guest.elf
           "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf -hlS build/android/halo_guest.elf | head -80
 
+      # In the functions where a device run found the guest's misaligned
+      # loads (port/android/host/host_memory.c does them, a trap each), the
+      # loads and stores the processor refuses at an address that is not a
+      # multiple of 4, other than off sp or pc: what is left of those sites.
+      - name: The misaligned loads' sites
+        if: env.HALO_ABI == 'armeabi-v7a'
+        run: |
+          "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump -d --no-show-raw-insn \
+            --disassemble-symbols=hs_evaluate_arithmetic,player_effect_screen_fade_out_evaluate,sound_class_set_gain_evaluate,scripted_looping_sound_start_evaluate,objects_scripting_set_scale_evaluate,objects_scripting_attach_evaluate,animation_get_node_orientations,overlay_animation_apply_continuous,overlay_animation_apply_continuous_scaled,animation_get_keyframe_translation,points_interpolate \
+            build/android/halo_guest.elf > trap-sites.txt
+          python3 - trap-sites.txt <<'EOF'
+          import re, sys
+          function, found = "?", {}
+          for line in open(sys.argv[1]):
+              name = re.match(r"[0-9a-f]+ <(\w+)>:", line)
+              if name:
+                  function = name.group(1)
+                  found.setdefault(function, [])
+                  continue
+              instruction = re.search(r"\t((?:v?ldm|v?stm|ldrd|strd|vldr|vstr)\w*)\t(.*)", line)
+              if instruction:
+                  base = re.search(r"\[(\w+)", instruction.group(2)) or re.match(r"(\w+)", instruction.group(2))
+                  if base.group(1) not in ("sp", "pc"):
+                      found[function].append(line.strip())
+          for function, lines in found.items():
+              print(f"{function}: {len(lines)}")
+              for line in lines:
+                  print("   ", line)
+          EOF
+
       - uses: actions/upload-artifact@v4
         with:
           name: halo-android-${{ env.HALO_ABI }}-${{ env.HALO_CONFIG }}
@@ -206,7 +236,7 @@ jobs:
 
       - name: Test the Android host and renderer
         run: |
-          python3 -m pytest -q tools/test_android_asm_convert.py tools/test_android_mirror_uploads.py             tools/test_android_frame_fences.py tools/test_android_static_geometry.py tools/test_android_render_policy.py             tools/test_android_ce_texture_cache.py tools/test_host_watch_hash.py tools/test_android_gl_texels.py
+          python3 -m pytest -q tools/test_android_asm_convert.py tools/test_android_mirror_uploads.py             tools/test_android_frame_fences.py tools/test_android_static_geometry.py tools/test_android_render_policy.py             tools/test_android_ce_texture_cache.py tools/test_host_watch_hash.py tools/test_android_gl_texels.py             tools/test_android_unaligned.py
 
       # upstream's tests of the engine's functions and of the sound code this
       # branch changes (tools/harness). Nine of them fail on this runner at
