@@ -9,7 +9,7 @@ thread being held up either way. The other builds count nothing.
 The kinds are the app's (port/android/host/host_perf.h, from
 HOST_PERF_WAIT_AUDIO on): the mixer's lock, a file read or written (a sound
 not yet read, a checkpoint saved), the frame limiter's sleep, and a texture
-not yet read from the map.
+not yet read from the map, and a job's last slices (port/linux/src/jobs.c).
 */
 
 #ifndef __HALO_WAIT_H
@@ -20,7 +20,9 @@ enum
 	_halo_wait_audio = 4,
 	_halo_wait_disk,
 	_halo_wait_pacing,
-	_halo_wait_texture
+	_halo_wait_texture,
+	/* (8 is the app's own) */
+	_halo_wait_jobs = 9
 };
 
 #ifdef HALO_ANDROID

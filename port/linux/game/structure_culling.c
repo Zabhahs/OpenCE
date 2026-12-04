@@ -21,6 +21,7 @@ Six-plane rejection and conservative facing summaries for structure buckets.
 #include "render/render_debug.h"
 #include "render/render_debug_geometry.h"
 #include "structures/structure_visibility.h"
+#include "halo_jobs.h"
 #include <float.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -1135,6 +1136,59 @@ boolean structure_culling_traverse(struct structure_bsp *structure)
 	}
 	profile_exit((*section));
 	return TRUE;
+}
+
+/* ---------- the walk as a job (debug.jobs: port/linux/src/jobs.c) */
+
+/* The walk reads the camera, the frustums and the clusters the portal walk
+found (render.camera, render.frustum, render.rendered_clusters), the culling
+data and the structure's tag data, and writes the surfaces' flags and count
+(render.environment_surface_flags and _count) and its own counters. Between
+structure_visibility_compute and structure_render_preprocess the game's
+thread draws the sky, the first-person weapon and the objects and finds the
+scene's lights: none of that writes what the walk reads, and nothing but
+structure_render.c reads what it writes, from structure_render_preprocess
+on, after structure_culling_wait. The bsp's culling data is freed only
+outside a window (a bsp switch, a map unloaded), and render_window waits
+for the walk before it returns. With the console's culling overlay or the
+game's profiler on, the walk is done at once on the game's thread: their
+records are not a worker's to write. */
+
+static struct halo_job structure_culling_job;
+
+static void structure_culling_traverse_job(void *structure, long first, long count)
+{
+	structure_culling_traverse((struct structure_bsp *)structure);
+}
+
+boolean structure_culling_traverse_begin(struct structure_bsp *structure)
+{
+	structure_culling_wait();
+	if (structure_culling_debug_enabled || profile_global_enable || !halo_jobs_worker_count() ||
+		!structure_culling_tests || !structure_culling_data_matches(structure))
+	{
+		return structure_culling_traverse(structure);
+	}
+	halo_jobs_start(&structure_culling_job, structure_culling_traverse_job, structure, 1, 1);
+	return TRUE;
+}
+
+void structure_culling_wait(void)
+{
+	static boolean warned_about_environment_surfaces = FALSE;
+
+	if (structure_culling_job.queued)
+	{
+		halo_jobs_wait(&structure_culling_job);
+		/* (as structure_visibility_compute says it of a walk done at once) */
+		if (render.environment_surface_count >= MAXIMUM_RENDERED_ENVIRONMENT_SURFACES &&
+			!warned_about_environment_surfaces)
+		{
+			error(_error_silent, "a frame stopped at %d structure triangles",
+				MAXIMUM_RENDERED_ENVIRONMENT_SURFACES);
+			warned_about_environment_surfaces = TRUE;
+		}
+	}
 }
 
 void structure_culling_structure_bsp_loaded(void)

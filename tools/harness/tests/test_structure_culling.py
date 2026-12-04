@@ -121,7 +121,9 @@ def generated(control=None):
     if control == "skip-missing-warning":
         surface_walk = mutated(surface_walk, *CONTROLS[control][0])
     surface_walk = surface_walk.split("profile_exit(render_structure_visibility_portal_traversal);", 1)[1]
+    # (the walk on a worker, debug.jobs, is tools/harness/tests/test_jobs.py's: here it is done at once)
     surface_walk = """static void structure_visibility_traverse_surface_lists(struct structure_bsp *structure) {}
+static boolean structure_culling_traverse_begin(struct structure_bsp *structure) { return structure_culling_traverse(structure); }
 static void fixture_visibility_surface_walk(struct structure_bsp *structure)
 {
     static boolean warned_about_missing_subclusters, warned_about_environment_surfaces;

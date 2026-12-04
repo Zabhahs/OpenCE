@@ -439,6 +439,9 @@ static void render_window(
 		halo_screen_ui_offset(FALSE);
 	}
 
+	/* port: the structure's surface walk finished (debug.jobs), also in a
+	window a movie drew in place of the scene */
+	structure_culling_wait();
 	bink_playback_render();
 	render_camera_debug_frustum(&render.camera, &render.frustum);
 	render_debug();

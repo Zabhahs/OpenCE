@@ -101,6 +101,7 @@ symbols in this file:
 #include "structures/structure_bsp_definitions.h"
 #include "structures/structure_visibility.h"
 #include "tag_files/tag_groups.h"
+#include "structure_culling.h" /* port: port/linux/game/structure_culling.c */
 
 /* ---------- constants */
 
@@ -648,6 +649,10 @@ void structure_render_preprocess(
 	void)
 {
 	struct structure_bsp *structure_bsp = global_structure_bsp_get();
+
+	/* port: the surfaces' walk, which a worker may still be doing while the
+	objects were drawn (debug.jobs), finished */
+	structure_culling_wait();
 
 	profile_enter(render_structure_build_triangle_arrays_section);
 

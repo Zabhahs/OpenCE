@@ -24,8 +24,8 @@ With display.stats_log the thread that presents frames writes two lines a
 second to the log:
 
   PERF fps=59.9 frame_ms p50=16.7 p95=16.9 p99=17.2 max=33.4 cpu_ms game=9.10 gl=5.20 audio=3.90 other=1.20 gpu_ms=7.4
-    wait_ms gl_call=0.00 gl_frame=0.31 gl_queue=0.00 trap=0.00 audio=0.00 disk=0.00 pacing=0.00 texture=0.00 watch=0.00
-    waits gl_call=0.0 gl_frame=0.2 gl_queue=0.0 trap=0.0 audio=0.0 disk=0.0 pacing=0.0 texture=0.0 watch=0.0
+    wait_ms gl_call=0.00 gl_frame=0.31 gl_queue=0.00 trap=0.00 audio=0.00 disk=0.00 pacing=0.00 texture=0.00 watch=0.00 jobs=0.00
+    waits gl_call=0.0 gl_frame=0.2 gl_queue=0.0 trap=0.0 audio=0.0 disk=0.0 pacing=0.0 texture=0.0 watch=0.0 jobs=0.0
   PERFT 167 166 168 ...
 
 frame_ms: the times between presents in that second. cpu_ms: each role's
@@ -198,7 +198,7 @@ static volatile uint32_t waited_nanoseconds[HOST_PERF_WAITS];
 static volatile uint32_t waited_count[HOST_PERF_WAITS];
 static const char *const wait_names[HOST_PERF_WAITS] =
 {
-	"gl_call", "gl_frame", "gl_queue", "trap", "audio", "disk", "pacing", "texture", "watch"
+	"gl_call", "gl_frame", "gl_queue", "trap", "audio", "disk", "pacing", "texture", "watch", "jobs"
 };
 
 static GLuint timer_queries[TIMER_QUERIES];

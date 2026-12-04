@@ -47,6 +47,9 @@ enum
 	/* (the host's own again: a first write to a page whose writes are watched,
 	which is a signal and an mprotect, on whichever thread wrote: host_memory.c) */
 	HOST_PERF_WAIT_WATCH,
+	/* (the guest's: the last slices of a job its workers run,
+	port/linux/src/jobs.c) */
+	HOST_PERF_WAIT_JOBS,
 	HOST_PERF_WAITS
 };
 

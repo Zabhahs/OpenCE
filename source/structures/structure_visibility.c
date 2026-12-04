@@ -1985,8 +1985,9 @@ void structure_visibility_compute(
 		0,
 		struct structure_visibility_cluster)->subclusters.count)
 	{
-		/* port: retain the original walk when culling is disabled or unavailable */
-		if (!structure_culling_traverse(structure))
+		/* port: retain the original walk when culling is disabled or unavailable;
+		the culling walk may run on a worker until structure_culling_wait */
+		if (!structure_culling_traverse_begin(structure))
 		{
 			structure_visibility_traverse_subclusters(structure);
 		}
@@ -2005,8 +2006,9 @@ void structure_visibility_compute(
 			warned_about_missing_subclusters = TRUE;
 		}
 
-		/* port: retain the original walk when culling is disabled or unavailable */
-		if (!structure_culling_traverse(structure))
+		/* port: retain the original walk when culling is disabled or unavailable;
+		the culling walk may run on a worker until structure_culling_wait */
+		if (!structure_culling_traverse_begin(structure))
 		{
 			structure_visibility_traverse_surface_lists(structure);
 		}

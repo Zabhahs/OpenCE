@@ -84,6 +84,10 @@ void structure_culling_structure_bsp_loaded(void);
 void structure_culling_dispose(void);
 void structure_culling_order_clusters(short *order, real const *distances, short count);
 boolean structure_culling_traverse(struct structure_bsp *structure);
+/* the walk, given to a worker (debug.jobs) when it can be: what it writes is
+there once structure_culling_wait returns */
+boolean structure_culling_traverse_begin(struct structure_bsp *structure);
+void structure_culling_wait(void);
 /* reads the starting tests from the settings */
 void structure_culling_initialize(void);
 void structure_culling_set_tests(long tests);

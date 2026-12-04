@@ -100,6 +100,15 @@ same defaults) */
 #endif
 #else
 #define RESOLUTION_SCALING "\"native\""
+#define ANDROID_32BIT_DEFAULT "false"
+#endif
+/* debug.jobs' default: a worker in the 32-bit ARM app, whose game thread is
+its limit on a four-core device; none elsewhere, which keeps every other
+build as it was */
+#ifdef HALO_ARM32_GUEST
+#define JOB_WORKERS_DEFAULT "1"
+#else
+#define JOB_WORKERS_DEFAULT "0"
 #endif
 
 static const struct config_setting config_settings[] =
@@ -1371,6 +1380,12 @@ static const struct config_setting config_settings[] =
 		"a processor core of its own, on a device with four or more\n"
 		"(port/android/host/host_perf.c). On by default in the 32-bit app. Read\n"
 		"by the app from the file." },
+	{ "debug.jobs", _config_integer, JOB_WORKERS_DEFAULT, "HALO_JOBS", _environment_value, _platform_all,
+		"Threads that take work off the game's thread, on other processor cores\n"
+		"(port/linux/src/jobs.c): the structure's surfaces a frame draws are\n"
+		"found while the game's thread draws the objects. 0 does it all on the\n"
+		"game's thread, as before; at most 3. 1 by default in the 32-bit app,\n"
+		"0 elsewhere. Read when the first map is drawn." },
 	{ "debug.mixer_lock", _config_boolean, "false", NULL, _environment_value, _platform_all,
 		"The game's sound calls take the mixer's lock and wait for it, as they\n"
 		"did before they went through a queue the mixer takes at each mix\n"
