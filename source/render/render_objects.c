@@ -1188,6 +1188,13 @@ static void render_object(
 					render_object_shadow_end(data);
 				}
 			}
+			/* port: debug.shadow_stats (port/linux/game/shadow_stats.c) */
+			shadow_stats_object(data->object_index, TRUE, level_of_detail_pixels, shadow_darkness);
+		}
+		else
+		{
+			/* port: debug.shadow_stats */
+			shadow_stats_object(data->object_index, FALSE, 0.f, 0.f);
 		}
 	}
 	else
