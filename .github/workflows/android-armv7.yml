@@ -33,9 +33,13 @@ on:
         description: "More compiler flags for the guest's game and platform code (an experiment)"
         type: string
         default: ""
+      keystore_export_key:
+        description: "Once only: an RSA public key (PEM, base64) to send the branch's signing key to, encrypted, instead of building"
+        type: string
+        default: ""
 
 concurrency:
-  group: android-armv7-${{ github.ref }}-${{ inputs.abi || 'armeabi-v7a' }}-${{ inputs.config || 'both' }}-${{ inputs.guest_flags || '' }}
+  group: android-armv7-${{ github.ref }}-${{ inputs.abi || 'armeabi-v7a' }}-${{ inputs.config || 'both' }}-${{ inputs.guest_flags || '' }}-${{ inputs.keystore_export_key && 'export' || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -53,7 +57,43 @@ env:
   HALO_SIGNER: 9dcee9c00fae643bbdb9d41106c8e794a062600efa425563c364ed0f12ab7d9d
 
 jobs:
+  # Once only: the debug key the armv7 branch's builds are signed with, from
+  # this branch's cache, encrypted to the public key given (a random AES key
+  # wrapped with RSA-OAEP), so that it can be kept as a repository secret.
+  # Only the holder of the private key can read the artifact.
+  keystore-export:
+    if: ${{ inputs.keystore_export_key != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: android-debug-keystore-armv7-1
+          fail-on-cache-miss: true
+      - name: Encrypt it
+        env:
+          EXPORT_KEY: ${{ inputs.keystore_export_key }}
+        run: |
+          set -euo pipefail
+          sha="$(keytool -list -v -keystore ~/.android/debug.keystore -storepass android | sed -n 's/^.*SHA256: //p' | head -1 | tr -d ':' | tr 'A-F' 'a-f')"
+          echo "keystore certificate SHA-256: $sha"
+          if [ "$sha" != "$HALO_SIGNER" ]; then echo "::error::not the armv7 key"; exit 1; fi
+          mkdir out
+          printf '%s' "$EXPORT_KEY" | base64 -d > "$RUNNER_TEMP/public.pem"
+          openssl rand -out "$RUNNER_TEMP/aes.key" 32
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in ~/.android/debug.keystore -out out/keystore.enc -pass file:"$RUNNER_TEMP/aes.key"
+          openssl pkeyutl -encrypt -pubin -inkey "$RUNNER_TEMP/public.pem" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in "$RUNNER_TEMP/aes.key" -out out/aes.key.enc
+          rm -f "$RUNNER_TEMP/aes.key"
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: keystore-encrypted
+          path: out
+          retention-days: 1
+
   android:
+    if: ${{ !inputs.keystore_export_key }}
     # The runner image has the Android SDK and NDK, a JDK and CMake.
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -173,6 +213,7 @@ jobs:
   # What can be checked without the device: the host's and the platform
   # layer's code compiled for the runner against stand-ins (tools/test_*.py).
   tests:
+    if: ${{ !inputs.keystore_export_key }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
