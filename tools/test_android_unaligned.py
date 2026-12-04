@@ -124,12 +124,11 @@ def dual(load, rt, rn, offset=0, mode="offset", rm=None, subtract=False, cond=AL
         amount = m.reg(rm) if rm is not None else abs(offset)
         offset_address = (base + amount if u else base - amount) & MASK
         address = offset_address if p else base
-        if load:
-            m.r[rt] = m.load(address)
-            m.r[rt + 1] = m.load(address + 4)
-        else:
-            m.store(address, m.reg(rt))
-            m.store(address + 4, m.reg(rt + 1))
+        for index, register in enumerate((rt, rt + 1)):
+            if not load:
+                m.store(address + 4 * index, m.reg(register))
+            elif register != PC:
+                m.r[register] = m.load(address + 4 * index)
         if (not p or w) and rn != PC:
             m.r[rn] = offset_address
         return address
@@ -263,11 +262,8 @@ def raw(word, address_of):
     return Instruction(word, "-", address_of)
 
 
-def with_bits(instruction, set_bits=0, cond=None):
-    word = instruction.word | set_bits
-    if cond is not None:
-        word = (word & 0x0FFFFFFF) | (cond << 28)
-    return Instruction(word, instruction.kind, instruction.run)
+def with_bits(instruction, set_bits):
+    return Instruction(instruction.word | set_bits, instruction.kind, instruction.run)
 
 
 # ---------- the table
