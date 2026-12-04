@@ -1316,7 +1316,10 @@ static int unaligned_do(uint32_t instruction, uint32_t pc, struct sigcontext *re
 			*kind = load ? "VLDM" : "VSTM";
 		}
 		size = words * 4;
-		if (first + words > 64 || !(address & 3) || fault < address || fault - address >= size)
+		/* (more than 16 doubles, or a register past d31 or s31, has no
+		defined meaning: "s32" on would be d16's halves) */
+		if (words > 32 || first + words > (is_double ? 64u : 32u) || !(address & 3) || fault < address ||
+			fault - address >= size)
 			return 0;
 		/* (single-precision register n is half n of the doubles' array) */
 		values = (char *)vfp->registers + first * 4;
@@ -1338,9 +1341,9 @@ static int unaligned_do(uint32_t instruction, uint32_t pc, struct sigcontext *re
 		uint32_t moved, values[2];
 
 		load = !((instruction >> 5) & 1);
-		/* (an odd first register, the pc or the base among them, and a pc
-		base with write-back have no defined meaning) */
-		if ((target & 1) || target >= 14 || (!(instruction & (1u << 22)) && (instruction & 0xf00)))
+		/* (an odd first register, the pc or the base among them, post-indexing
+		with W set, and a pc base with write-back have no defined meaning) */
+		if ((target & 1) || target >= 14 || (!pre && write_back) || (!(instruction & (1u << 22)) && (instruction & 0xf00)))
 			return 0;
 		if (base_register == 15)
 			base &= ~3u;
