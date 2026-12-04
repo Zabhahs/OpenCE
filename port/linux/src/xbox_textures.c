@@ -1269,6 +1269,9 @@ struct texture_entry
 	GLuint hud_upscale;
 	unsigned long hud_upscale_levels;
 	BOOL hud_upscale_checked;
+	/* whether its texels have been uploaded (one drawn only as its high-res
+	texture has none of its own in GL: xgpu_memory_log) */
+	BOOL uploaded;
 	/* the newest generation of its pages (memory_watch_generation) as of the
 	memory watch serial read before it was found: the same while no watched
 	page has been written since (0: never found) */
@@ -1669,6 +1672,7 @@ GLuint xgpu_texture_get(const DWORD *resource, const D3DCOLOR *palette, GLenum *
 			}
 			upload(entry->texture, entry->target, &entry->description, (const unsigned char *)entry->address, palette,
 				custom_edition_texels_order(entry->address));
+			entry->uploaded = TRUE;
 			xgpu_statistics_texture_upload(entry->size);
 		}
 	}
@@ -1749,4 +1753,124 @@ void xgpu_texture_cache_begin_frame(void)
 			}
 		}
 	}
+}
+
+/* every texture let go, as the sweep above lets go of one not drawn (the
+game's texture_cache_flush, as a map is unloaded and as mods change:
+source/cache/xbox_texture_cache.c): a map's are not kept beside the next
+map's for the half minute until the sweeps find them. Nothing else keeps
+their names: each draw asks for its textures again (bind_textures,
+d3d8_gl.c), the recent lookups are forgotten by the drop serial, and one
+still drawn is uploaded again from its texels. */
+void xgpu_texture_cache_flush(void)
+{
+	unsigned long index;
+	BOOL dropped = FALSE;
+
+	for (index = 0; index < TEXTURE_BUCKET_COUNT; index++)
+	{
+		while (texture_buckets[index])
+		{
+			struct texture_entry *entry = texture_buckets[index];
+
+			texture_buckets[index] = entry->next;
+			glDeleteTextures(1, &entry->texture);
+			if (entry->hud_upscale)
+				glDeleteTextures(1, &entry->hud_upscale);
+			free(entry);
+			dropped = TRUE;
+		}
+	}
+	if (dropped)
+	{
+		xgpu_gl_state_invalidate();
+		texture_drop_serial++;
+	}
+}
+
+/* ---------- memory in use */
+
+/* hud_hires.c: the bytes GL has of the high-res HUD's textures, and of an
+RGBA texture of a size with all its mip levels */
+unsigned long hud_hires_memory(void);
+unsigned long hud_hires_mipmapped_bytes(unsigned long width, unsigned long height);
+
+/* the bytes GL has of a texture's levels as upload() gives them: its DXT
+blocks as they are where the driver has S3TC, DXT1 as ASTC 4x4 blocks
+(16 bytes each) on Android with display.dxt1_astc, everything else 32 bits
+a texel (the web build's other decoded cases are counted as blocks) */
+static unsigned long texture_gl_bytes(const struct texture_entry *entry)
+{
+	const struct xgpu_texture_description *description = &entry->description;
+	struct format_information information = format_information(description->format);
+	unsigned long block_bytes = 0, bytes = 0, level;
+
+	if (description->compressed)
+	{
+		block_bytes = information.bytes;
+#ifdef HALO_GLES
+		if (!xgpu_capabilities.s3tc)
+			block_bytes = 0;
+#endif
+#ifdef HALO_ANDROID
+		if (!block_bytes && information.kind == _texel_dxt1 && entry->target != GL_TEXTURE_3D &&
+			xgpu_capabilities.astc && config_boolean("display.dxt1_astc"))
+			block_bytes = 16;
+#endif
+	}
+	for (level = 0; level < description->levels; level++)
+	{
+		unsigned long width = level_dimension(description->width, level);
+		unsigned long height = level_dimension(description->height, level);
+		unsigned long depth = level_dimension(description->depth, level);
+
+		if (block_bytes)
+			bytes += ((width + 3) / 4) * ((height + 3) / 4) * block_bytes * depth;
+		else
+			bytes += width * height * depth * 4;
+	}
+	return description->cube_map ? bytes * 6 : bytes;
+}
+
+/* a line in the log as a map's tags are loaded and as they are unloaded
+(scenario_tags_load and scenario_tags_unload, source/cache/cache_files.c),
+so that a run's log says what each level took: the process's resident and
+swapped memory as Linux and Android give them (0 where there is no /proc),
+the textures here, their count and the kilobytes GL has of their texels
+(what a driver adds is its own), and the high-res HUD's (hud_hires.c's,
+and the sheets upscaled for the textures here) */
+void xgpu_memory_log(const char *map_name, const char *event)
+{
+	unsigned long resident = 0, swapped = 0, count = 0, bytes = 0, hud_bytes = hud_hires_memory();
+	unsigned long index;
+	FILE *status = fopen("/proc/self/status", "r");
+
+	if (status)
+	{
+		char line[128];
+
+		while (fgets(line, sizeof(line), status))
+		{
+			if (!strncmp(line, "VmRSS:", 6))
+				resident = strtoul(line + 6, NULL, 10);
+			else if (!strncmp(line, "VmSwap:", 7))
+				swapped = strtoul(line + 7, NULL, 10);
+		}
+		fclose(status);
+	}
+	for (index = 0; index < TEXTURE_BUCKET_COUNT; index++)
+	{
+		const struct texture_entry *entry;
+
+		for (entry = texture_buckets[index]; entry; entry = entry->next)
+		{
+			count++;
+			if (entry->uploaded)
+				bytes += texture_gl_bytes(entry);
+			if (entry->hud_upscale)
+				hud_bytes += hud_hires_mipmapped_bytes(entry->description.width * 4, entry->description.height * 4);
+		}
+	}
+	platform_log("MEMORY map=%s event=%s rss_kb=%lu swap_kb=%lu textures=%lu texture_kb=%lu hud_kb=%lu",
+		map_name, event, resident, swapped, count, bytes / 1024, hud_bytes / 1024);
 }

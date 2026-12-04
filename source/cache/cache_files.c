@@ -268,6 +268,10 @@ static boolean cache_file_structure_bsp_tag_valid(
 static struct cache_file_globals cache_file_globals = { 0 };
 /* port: the name the map loaded last was loaded by (scenario_tags_load) */
 static char cache_file_loaded_name[64];
+/* port: a line in the log of the memory the process and its textures take,
+once a map's tags are loaded and before they are unloaded
+(port/linux/src/xbox_textures.c) */
+extern void xgpu_memory_log(char const *map_name, char const *event);
 extern struct cache_file_tag_instance *global_tag_instances;
 /* port: global_tag_instances' count. The menus add their tags to a copy of
 the table (port/linux/game/menu_tags.c); the map's tag header keeps its own,
@@ -609,6 +613,8 @@ char const *cache_files_map_directory(
 void scenario_tags_unload(
 	void)
 {
+	/* port: what the map took, logged before any of it goes */
+	xgpu_memory_log(cache_file_loaded_name, "unload");
 	/* port: the high-res HUD forgets this map's bitmaps (port/linux/game/hud_hires_tags.c) */
 	{
 		extern void hud_hires_tags_unloaded(void);
@@ -1277,6 +1283,8 @@ long scenario_tags_load(
 			/* port: clear prior mods; MCC resources remain authored. */
 			mods_tags_loaded(scenario_name);
 			result = cache_file_globals.tag_header->scenario_tag_index;
+			/* port: (the memory in use with the map's tags loaded, logged) */
+			xgpu_memory_log(cache_file_loaded_name, "load");
 		}
 		else
 		{
@@ -1323,6 +1331,8 @@ long scenario_tags_load(
 				mods_tags_loaded(stripped_scenario_name);
 			}
 			result = cache_file_globals.tag_header->scenario_tag_index;
+			/* port: (the memory in use with the map's tags loaded, logged) */
+			xgpu_memory_log(cache_file_loaded_name, "load");
 		}
 
 		return result;
@@ -1445,6 +1455,8 @@ long scenario_tags_load(
 				mods_tags_loaded(stripped_scenario_name);
 			}
 			result = cache_file_globals.tag_header->scenario_tag_index;
+			/* port: (the memory in use with the map's tags loaded, logged) */
+			xgpu_memory_log(cache_file_loaded_name, "load");
 		}
 		/* port: a map refused is closed for the next to open */
 		else
