@@ -133,15 +133,26 @@ jobs:
         run: ccache --show-stats
 
       - name: What the APK holds
+        env:
+          HAS_KEY: ${{ secrets.ARMV7_DEBUG_KEYSTORE_BASE64 != '' && '1' || '' }}
         run: |
           unzip -l dist/halo-android-$HALO_CONFIG/*.apk | grep -E "lib/|assets/halo_guest" || true
           # the certificate it is signed with: it installs over the build on a
           # device (adb install -r) only if that one has the same
-          apksigner="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner"
-          signer="$("$apksigner" verify --print-certs dist/halo-android-$HALO_CONFIG/*.apk | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' || true)"
+          # (the newest build-tools that has apksigner: an empty signer here
+          # once came from a build-tools folder without it)
+          apksigner="$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)"
+          echo "apksigner: $apksigner"
+          certs="$("$apksigner" verify --print-certs dist/halo-android-$HALO_CONFIG/*.apk 2>&1 || true)"
+          signer="$(printf '%s\n' "$certs" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
           echo "signer SHA-256: $signer"
-          if [ "$signer" != "$HALO_SIGNER" ]; then
-            echo "::warning::This APK is not signed with the armv7 branch's key ($HALO_SIGNER): it does not install over a build that is."
+          if [ -z "$signer" ]; then
+            printf '%s\n' "$certs"
+            echo "::warning::could not read the APK's certificate"
+          elif [ "$signer" != "$HALO_SIGNER" ]; then
+            echo "::warning::This APK is not signed with the TV build's key ($HALO_SIGNER): it does not install over it (adb install -r)."
+            # with the key's secret there, a wrong key is a fault of the build
+            if [ -n "$HAS_KEY" ]; then exit 1; fi
           fi
           ls -l build/android/halo_guest.elf
           "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf -hlS build/android/halo_guest.elf | head -80
