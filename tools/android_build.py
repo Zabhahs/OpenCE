@@ -736,6 +736,12 @@ def generate_android_build(n: Writer, sln: Any) -> None:
         "-DMBEDTLS_THREADING_C", "-DMBEDTLS_THREADING_PTHREAD",
         # (the 32-bit host: files past 2 GB, as the 64-bit one's off_t has)
         *(["-D_FILE_OFFSET_BITS=64"] if arm32 else []),
+        # (a build for one device, configure.py --android-guest-cpu: the host
+        # for its processor too, as the guest is. The GL thread, the misaligned
+        # loads it does for the guest and the memory watch are the host's.
+        # The floating-point ABI is the NDK's softfp either way.)
+        *([f"-mcpu={getattr(sln, 'android_guest_cpu')}"]
+          if arm32 and getattr(sln, "android_guest_cpu", None) else []),
     ])
     host_sources = sorted((PORT_DIR / "host").glob("*.c")) + [
         LINUX_DIR / "src" / "posix_files.c", LINUX_DIR / "src" / "posix_net.c",
