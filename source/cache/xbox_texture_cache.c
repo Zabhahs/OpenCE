@@ -577,6 +577,14 @@ void texture_cache_flush(
 	android_ce_texture_reset();
 #endif
 	lruv_flush(xbox_texture_cache_globals.cache);
+	/* port: and the renderer's textures of the bitmaps flushed go with them
+	(port/linux/src/xbox_textures.c), where it kept each until it had not
+	been drawn for half a minute: a map's beside the next map's */
+	{
+		extern void xgpu_texture_cache_flush(void);
+
+		xgpu_texture_cache_flush();
+	}
 
 	return;
 }

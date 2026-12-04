@@ -6,14 +6,16 @@ uploaded, and each one's GL texture.
 
 Which bitmap is at an address the game knows (from the loaded map's tags:
 port/linux/game/hud_hires_tags.c). Each texture is decoded from its PNG when
-first drawn and kept: up to 71 of the HUD's, about 227 MB with their mip
-levels, though a game draws only some (the scopes' only when zoomed), and
-the titles of the menus shown, about 3 MB each (11 MB for the carnage
-report's, a whole panel), and their button icons, about 0.3 MB each (5.3
-MB for the message icons' sheet). On the desktop builds a map's HUD PNGs
-are decoded as it loads, on a thread of their own, so that the HUD's first
-frame only uploads them (decoding them there held that frame up); what is
-decoded and not drawn is let go when the map is unloaded.
+first drawn and kept until its map is unloaded: up to 71 of the HUD's, about
+227 MB with their mip levels, though a game draws only some (the scopes'
+only when zoomed), and the titles of the menus shown, about 3 MB each (11
+MB for the carnage report's, a whole panel), and their button icons, about
+0.3 MB each (5.3 MB for the message icons' sheet). On the desktop builds a
+map's HUD PNGs are decoded as it loads, on a thread of their own, so that
+the HUD's first frame only uploads them (decoding them there held that
+frame up); what is decoded and not drawn is let go when the map is
+unloaded, and so are the textures, which the next map decodes again as it
+draws them: a level's do not stay through the levels after it.
 They are drawn with linear filtering and their mip levels (d3d8_gl.c,
 configure_sampler), as they are larger than they appear.
 
@@ -61,6 +63,8 @@ static struct
 {
 	unsigned int texture;
 	unsigned long levels;
+	/* what GL has of it (hud_hires_memory) */
+	unsigned long bytes;
 	int failed;
 	int other_pixels_logged;
 	/* (decoded ahead: these, the decoding thread's until it is done, under
@@ -636,6 +640,35 @@ static unsigned int png_pixels_texture(unsigned char *pixels, unsigned long widt
 	return texture;
 }
 
+/* the bytes GL has of an RGBA texture of this size with all its mip levels
+(the textures made here, and xbox_textures.c's count of the upscaled sheets) */
+unsigned long hud_hires_mipmapped_bytes(unsigned long width, unsigned long height)
+{
+	unsigned long bytes = 0;
+
+	while (width && height)
+	{
+		bytes += width * height * 4;
+		if (width == 1 && height == 1)
+			break;
+		width = width > 1 ? width >> 1 : 1;
+		height = height > 1 ? height >> 1 : 1;
+	}
+	return bytes;
+}
+
+/* the bytes GL has of the textures decoded and kept (xbox_textures.c's
+xgpu_memory_log) */
+unsigned long hud_hires_memory(void)
+{
+	unsigned long bytes = 0;
+	long asset;
+
+	for (asset = 0; asset < MAXIMUM_TEXTURES; asset++)
+		bytes += textures[asset].bytes;
+	return bytes;
+}
+
 unsigned int hud_hires_png_texture(const void *png, unsigned long size, unsigned long *levels)
 {
 	unsigned long width = 0, height = 0;
@@ -680,6 +713,7 @@ unsigned int hud_hires_override_texture(long asset, unsigned long *levels)
 		if (!decoded)
 			pixels = png_decode((const unsigned char *)embedded->png, embedded->png_size, &width, &height);
 		textures[asset].texture = png_pixels_texture(pixels, width, height, &textures[asset].levels);
+		textures[asset].bytes = textures[asset].texture ? hud_hires_mipmapped_bytes(width, height) : 0;
 	}
 	if (!textures[asset].texture)
 	{
@@ -735,7 +769,8 @@ static void *decode_thread_main(void *unused)
 }
 #endif
 
-void hud_hires_map_unloaded(void)
+/* the decoding ahead stopped, and what was decoded and not drawn let go */
+static void decode_ahead_stop(void)
 {
 #ifdef HUD_HIRES_DECODE_AHEAD
 	long asset;
@@ -754,13 +789,36 @@ void hud_hires_map_unloaded(void)
 #endif
 }
 
+void hud_hires_map_unloaded(void)
+{
+	long asset;
+
+	decode_ahead_stop();
+	/* the textures go with the map, each decoded again when it is next
+	drawn: what one level drew (a scope's 21 MB) is not held through the
+	levels after it, nor the menus' titles through a game. Whoever draws one
+	asks for it by its number each time (hud_hires_override_texture), so
+	none has a name that is gone. */
+	for (asset = 0; asset < MAXIMUM_TEXTURES; asset++)
+	{
+		if (textures[asset].texture)
+		{
+			xgpu_gl_texture_deleted(textures[asset].texture);
+			glDeleteTextures(1, &textures[asset].texture);
+			textures[asset].texture = 0;
+			textures[asset].levels = 0;
+			textures[asset].bytes = 0;
+		}
+	}
+}
+
 void hud_hires_map_loaded(const long *assets, long count)
 {
 #ifdef HUD_HIRES_DECODE_AHEAD
 	long index, queued = 0;
 	pthread_t thread;
 
-	hud_hires_map_unloaded();
+	decode_ahead_stop();
 	/* (none for a test's run that draws nothing, or with the high-res HUD
 	off: then each is decoded when first drawn, as titles are) */
 	if (!config_boolean("display.high_res_hud") || config_boolean("debug.null_renderer"))
