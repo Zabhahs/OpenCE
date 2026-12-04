@@ -160,7 +160,10 @@ jobs:
       # In the functions where a device run found the guest's misaligned
       # loads (port/android/host/host_memory.c does them, a trap each), the
       # loads and stores the processor refuses at an address that is not a
-      # multiple of 4, other than off sp or pc: what is left of those sites.
+      # multiple of 4, other than off sp, pc or r11: none, now that their units
+      # are compiled for data at any address (tools/android_build.py,
+      # GUEST_ARM_UNALIGNED_DATA_FILES). points_interpolate's are listed only:
+      # its callers in model_animations.c pass it copies.
       - name: The misaligned loads' sites
         if: env.HALO_ABI == 'armeabi-v7a'
         run: |
@@ -179,12 +182,18 @@ jobs:
               instruction = re.search(r"\t((?:v?ldm|v?stm|ldrd|strd|vldr|vstr)\w*)\t(.*)", line)
               if instruction:
                   base = re.search(r"\[(\w+)", instruction.group(2)) or re.match(r"(\w+)", instruction.group(2))
-                  if base.group(1) not in ("sp", "pc"):
+                  if base.group(1) not in ("sp", "pc", "r11"):
                       found[function].append(line.strip())
+          failed = False
           for function, lines in found.items():
               print(f"{function}: {len(lines)}")
               for line in lines:
                   print("   ", line)
+              if lines and function != "points_interpolate":
+                  print(f"::error::{function} loads or stores several words or a floating-point register off a "
+                        "pointer that can be to any address")
+                  failed = True
+          sys.exit(1 if failed else 0)
           EOF
 
       - uses: actions/upload-artifact@v4
